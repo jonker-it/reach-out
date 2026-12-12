@@ -7,7 +7,7 @@ fallback, section "Relay 1.4"); they stay encrypted end to end, so the relay
 cannot read screen data, input or files.
 
 Transport: UDP, default port 47800, one message per datagram; or the TCP
-fallback ports (default 8443, then 443, then 80) with a 2-byte length in front of each message
+fallback ports (default 8445, then 443, then 80) with a 2-byte length in front of each message
 (section "Relay 1.4"). The first byte
 of every datagram says what it is:
 
@@ -615,7 +615,7 @@ a failed copy contains "copy FAILED".
 Some networks block UDP (phone hotspots, hotels, company networks): Reach Out
 then hangs on "Connecting to server". The relay also listens on one or more
 TCP ports, `ReachRelay.ini [Relay] TcpPort` (comma separated in order of
-preference, at most 4, default `8443,443,80`, `0` = off; Manager: Settings >
+preference, at most 4, default `8445,443,80`, `0` = off; Manager: Settings >
 Ports). A port another program holds (a web server on 443) is skipped; the
 relay listens on the others (or UDP only) and STATUS says why (`tcp.error`).
 
@@ -635,7 +635,7 @@ drops the client starts over on UDP.
 
 | Relay to client | Meaning |
 |---|---|
-| `PORTS <udp> <tcp,tcp,...>` | Sent once after the first HELLO: the relay's UDP port and the TCP fallback ports it really listens on, comma separated in order (`0` = none). Reach Out keeps them in `Reach.ini [Relay] TcpPort` (default `8443,443,80`; a customer build may have `TcpPort=` built in). |
+| `PORTS <udp> <tcp,tcp,...>` | Sent once after the first HELLO: the relay's UDP port and the TCP fallback ports it really listens on, comma separated in order (`0` = none). Reach Out keeps them in `Reach.ini [Relay] TcpPort` (default `8445,443,80`; a customer build may have `TcpPort=` built in). |
 
 ### Relay fallback (relay forwarding)
 
@@ -850,7 +850,7 @@ Admin pipe: `STATUS` adds `free.community` (True = the free version),
   the server license (`ShownName`); only the vendor's relay uses its own
   Brand.ini name. A logo only when the license allows branding.
 - Online license check of a Pro server, once a day (first 2 minutes after the
-  start), on its own thread: `GET http://relay.arnoldit.nl:<8443|443|80>/reach/licensecheck?key=<license key id>&server=<server id>&pc=<16 hex>&n=<16 hex nonce>&pub=<the relay's public key, 128 hex>&sig=<its signature over "ReachLicenseAsk1 <KEY> <SERVER> <pc> <nonce>">`; the vendor answers only when the public key gives that server ID and the license on record was made for it.
+  start), on its own thread: `GET http://relay.arnoldit.nl:<8445|443|80>/reach/licensecheck?key=<license key id>&server=<server id>&pc=<16 hex>&n=<16 hex nonce>&pub=<the relay's public key, 128 hex>&sig=<its signature over "ReachLicenseAsk1 <KEY> <SERVER> <pc> <nonce>">`; the vendor answers only when the public key gives that server ID and the license on record was made for it.
   The vendor's relay answers `<OK|REVOKED|COPIED> <nonce> <signature>`; the
   signature (vendor key, ECDSA P-256) covers `ReachLicenseCheck1 <state> <KEY>
   <SERVER> <pc> <nonce>`. REVOKED = the key `S<key id>` is revoked in the
@@ -1023,7 +1023,7 @@ on its own TCP ports (`GET /reach/ws`); a web server on 443 passes it on:
 
 ```
 location /reach/ws {
-    proxy_pass http://127.0.0.1:8443;
+    proxy_pass http://127.0.0.1:8445;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
@@ -1061,14 +1061,14 @@ client falls back to the free license as for any bad key.
 
 ### Self-test probe (relay to relay)
 
-`GET http://<relay>:<tcp>/reach/probe?udp=47800&tcp=8443,443,80`: the relay
+`GET http://<relay>:<tcp>/reach/probe?udp=47800&tcp=8445,443,80`: the relay
 tries the **asking address** (never another one) with a RELAY_HELLO on UDP
 and on each TCP port (framed), 3 s each, and answers `text/plain`:
 
 ```
 PROBE <the asking address>
 UDP 47800 OK <key fingerprint without spaces> <ms> | NOANSWER | OTHER
-TCP 8443 OK <fingerprint> <ms> | OTHER | CLOSED <why>
+TCP 8445 OK <fingerprint> <ms> | OTHER | CLOSED <why>
 ```
 
 At most once per 20 s per address and 30 a minute in all; a relay can turn
@@ -1143,3 +1143,15 @@ BAN, UNBAN, PLACESET, BRANDSET and PRICESSET answer `ERR Managed by the
 primary relay ...`. STATUS adds `srv.servers`, `cluster.role` and
 `cluster.primary`. APPROVESERVER and SERVERLICENSENEW take the number of
 relays as a last argument (default 1).
+
+
+## Default TCP port 8445 (2026-12-12)
+
+The first TCP fallback port is now 8445 instead of 8443: the default list is
+`8445,443,80` (relay `DefaultTcpPorts`, Manager `DefaultTcpPortList`, Reach
+Out `DefaultRelayTcpPorts`). The license check and the self-test probe ask
+`relay.arnoldit.nl:8445` first (then 443 / 80), a primary relay address
+without a port gets `:8445`, and backup relays are probed on 8445. No
+protocol change: the relay still announces its real ports in `PORTS`, so a
+relay that keeps `TcpPort=8443,...` in its ReachRelay.ini keeps working with
+new clients, and old clients learn 8445 from a new relay.

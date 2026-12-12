@@ -68,7 +68,7 @@ extra ships with the exe.
 **Network.** One UDP socket does everything: register with the server,
 **UDP hole punching** for a direct PC-to-PC path (also inside the same LAN),
 and relay forwarding as the last way out. Networks that block UDP fall back
-to TCP (ports 8443, 443, 80) and then to a WebSocket (`wss://`), also through
+to TCP (ports 8445, 443, 80) and then to a WebSocket (`wss://`), also through
 the system proxy. Backup servers are tried by themselves when the main one
 cannot be reached.
 

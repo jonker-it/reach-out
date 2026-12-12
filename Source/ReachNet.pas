@@ -20,10 +20,10 @@ const
   /// Built-in free license: always accepted by the relay, no signup needed.
   ReachFreeLicenseKey = 'REACH-FREE';
   /// The relay's TCP fallback port, for networks that block UDP.
-  /// Several, tried in this order: 8443 is free on most servers, 443 gets
+  /// Several, tried in this order: 8445 is free on most servers, 443 gets
   /// through almost every network, 80 (plain web) is the last resort where
   /// only web traffic is let out.
-  DefaultRelayTcpPorts = '8443,443,80';
+  DefaultRelayTcpPorts = '8445,443,80';
 
 var
   /// TCP fallback port of the relay (0 = none); from Reach.ini, updated by
@@ -347,9 +347,9 @@ function MachineFingerprint: string;
 /// Formats "123456789" as "123 456 789".
 function FormatReachID(const AID: string): string;
 
-/// "8443,443" -> [8443, 443] (at most 4); "0", "" or nothing valid -> [].
+/// "8445,443" -> [8445, 443] (at most 4); "0", "" or nothing valid -> [].
 function ParsePortList(const S: string): TArray<Word>;
-/// [8443, 443] -> "8443,443"; [] -> "0".
+/// [8445, 443] -> "8445,443"; [] -> "0".
 function PortListText(const APorts: TArray<Word>): string;
 
 implementation

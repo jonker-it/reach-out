@@ -603,7 +603,7 @@ begin
         Defaults.ReadInteger('Relay', 'Port', DefaultRelayPort));
       Key := User.ReadString('Relay', 'Key', Defaults.ReadString('Relay', 'Key', ''));
     end;
-    // TCP fallback ports for networks that block UDP ("8443,443,80", 0 = none).
+    // TCP fallback ports for networks that block UDP ("8445,443,80", 0 = none).
     // The server tells its real ones (PORTS), which are then kept here (UiTick).
     GRelayTcpPorts := Trim(User.ReadString('Relay', 'TcpPort',
       Defaults.ReadString('Relay', 'TcpPort', EmbeddedConfig.ReadString('Relay',

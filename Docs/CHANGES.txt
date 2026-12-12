@@ -81,7 +81,7 @@ Added
   speed, company name and logo, backup relays, the IT menu (checks, tools,
   scripts) and PC Move, unattended access and recording. With a free key the
   IT menu says "This is a Pro feature".
-- TCP fallback on ports 8443, 443 and 80, tried in that order when UDP is
+- TCP fallback on ports 8445, 443 and 80, tried in that order when UDP is
   blocked; the relay setup opens all three in Windows Firewall.
 - Backup schedule: pick the days and hours (e.g. "3", "9,13,17", "8-18", "*")
   in Manager > Settings > Backup.
@@ -203,6 +203,12 @@ Fixed
   behind the new title bar, which Windows drew now and then.
 
 Changed
+- The first TCP fallback port is now 8445 (was 8443): default list
+  8445,443,80 in Reach Out, the relay and the Manager; the relay setup opens
+  TCP 8445 and removes its old 8443 rule; the license check, self-test probe
+  and a primary relay address without a port use 8445. A relay whose
+  ReachRelay.ini already has a TcpPort keeps its list (change it in Manager >
+  Settings > Ports); Reach Out learns the ports from the relay (PORTS).
 - Open core (no change for users): the IT checks, scripts, PC Move and the IT
   menu moved to Source\Pro (closed). The open units reach them only through
   hooks (ReachExtensions, ReachSession GProbeRun/GScriptStart/GScriptStop), so
