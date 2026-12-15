@@ -1,8 +1,8 @@
 unit ReachTools;
 
-{ The extras of a session, on both PCs: chat, a shared clipboard (text), file
-  transfer both ways, the list of the other PC's screens, a remote restart and
-  a session report. Everything travels as reliable messages (TMsgChannel in
+{ The extras of a session, on both PCs: chat, a shared clipboard (text,
+  pictures and copied files), file transfer both ways (folders too), the
+  list of the other PC's screens, a remote restart and a session report. Everything travels as reliable messages (TMsgChannel in
   ReachFrames); TReachSession feeds received messages in and calls Tick often.
   The chat and files window is built in code, so it has no .dfm. }
 
@@ -11,7 +11,7 @@ interface
 uses
   Winapi.Windows, Winapi.Messages, Winapi.ShellAPI, System.SysUtils,
   System.Classes, System.Types, System.Generics.Collections, System.IOUtils,
-  System.ZLib, System.IniFiles, System.Math, Vcl.Graphics, Vcl.Forms, Vcl.Controls, Vcl.StdCtrls, Vcl.ExtCtrls, Vcl.Dialogs, Vcl.Clipbrd,
+  System.ZLib, System.IniFiles, System.Math, Vcl.Graphics, Vcl.Forms, Vcl.Controls, Vcl.StdCtrls, Vcl.ExtCtrls, Vcl.Dialogs, Vcl.Clipbrd, Vcl.Imaging.pngimage,
   ReachFrames, ReachNet, ReachConsent, ReachTheme, ReachCapture;
 
 type
@@ -60,6 +60,15 @@ type
     Stream: TFileStream;
     Path: string;
     Size, Done: Int64;
+    Batch: Cardinal;   // 0 = an ordinary file, else a clipboard batch
+  end;
+
+  /// One file to send. Path = '' marks the end of a clipboard batch.
+  TTxItem = record
+    Path: string;      // full path on this PC
+    Rel: string;       // name for the other PC: "a.txt" or "Folder/sub/a.txt"
+    Size: Int64;
+    Batch: Cardinal;   // 0 = ordinary transfer, else a clipboard batch
   end;
 
   TSessionTools = class
@@ -74,11 +83,26 @@ type
     FClipWnd: HWND;
     FClipListening: Boolean;
     FLastClip: string;         // text we put on the clipboard ourselves (no echo)
+    FClipSeq: DWORD;           // clipboard number right after we filled it (no echo)
+    FImgOut: TBytes;           // clipboard picture (PNG) being sent, paced like files
+    FImgPos: Integer;
+    FImgIn: TMemoryStream;     // clipboard picture coming in
+    FImgInBusy: Boolean;       // its first part has come
+    FImgInOk: Boolean;         // not too large so far
+    // Copied files: offered (sender) and fetched (receiver)
+    FNextClipBatch: Cardinal;
+    FClipOfferBatch: Cardinal;
+    FClipOffer: TArray<TTxItem>;
+    FClipWantBatch: Cardinal;
+    FClipRoots: TArray<string>;
+    FClipDir: string;          // this session's folder for copied files
     // Sending files
-    FSendQueue: TList<string>;
+    FSendQueue: TList<TTxItem>;
     FTx: TFileStream;
     FTxID: Cardinal;
     FTxName: string;
+    FTxRel: string;
+    FTxBatch: Cardinal;
     FTxSize, FTxDone: Int64;
     FNextFileID: Cardinal;
     // Receiving files
@@ -116,6 +140,18 @@ type
     procedure FormSendFiles(Sender: TObject; const AFiles: TArray<string>);
     procedure ClipWndProc(var Msg: TMessage);
     procedure ClipboardChanged;
+    procedure MarkClipSet;
+    function ShareOn: Boolean;
+    procedure SendClipImage;
+    procedure GotClipImage(const AMsg: TChannelMsg);
+    procedure SendClipFiles(const AFiles: TArray<string>);
+    procedure GotClipFiles(const AData: TBytes);
+    procedure GotClipFetch(const AData: TBytes);
+    procedure GotClipDone(const AData: TBytes);
+    procedure GotFileRefuse(const AData: TBytes);
+    procedure StartReceive(AID: Cardinal; ASize: Int64; ABatch: Cardinal;
+      const ARel: string);
+    function ClipFolder: string;
     procedure Whole(const AMsg: TChannelMsg; out AText: string; out ADone: Boolean);
     procedure GotFileOffer(const AData: TBytes);
     procedure GotFileData(const AData: TBytes);
@@ -129,6 +165,7 @@ type
     procedure DoRestart;
     procedure DoElevate;
     procedure PumpFiles;
+    procedure PumpImage;
     procedure WriteReport;
     function ReceiveFolder: string;
     function GetRestartAsked: Boolean;
@@ -193,6 +230,10 @@ function InitiateSystemShutdownEx(lpMachineName, lpMessage: PWideChar;
 
 const
   MaxClipText = 1024 * 1024;   // larger clipboard texts are not shared
+  MaxClipImage = 16 * 1024 * 1024;     // PNG bytes; larger pictures are not shared
+  MaxClipPixels = 40 * 1000 * 1000;    // nor pictures with more pixels than this
+  MaxClipFiles = 2000;                 // copied files shared through the clipboard:
+  MaxClipBytes = Int64(200) * 1024 * 1024;  // at most this many and this much
   FileBacklog = 48;            // file messages queued before waiting for acks
   FileChunk = MsgPayload - 4;  // [id:4] + data
   ThumbWidth = 192;            // little screen pictures for the helper
@@ -213,6 +254,121 @@ begin
     Result := Format('%.0f KB', [ABytes / 1024])
   else
     Result := Format('%d bytes', [ABytes]);
+end;
+
+type
+  /// The DROPFILES header of CF_HDROP (the file names follow it).
+  TDropFilesHdr = packed record
+    pFiles: DWORD;
+    pt: TPoint;
+    fNC: BOOL;
+    fWide: BOOL;
+  end;
+
+/// A relative path from the other PC made safe: no drive, no "..", no empty
+/// or dot parts, no characters Windows does not allow; '\' between parts.
+/// '' when nothing is left.
+function SafeRelPath(const ARel: string): string;
+var
+  Part, Clean: string;
+  C: Char;
+begin
+  Result := '';
+  for Part in StringReplace(ARel, '\', '/', [rfReplaceAll]).Split(['/']) do
+  begin
+    Clean := '';
+    for C in Part do
+      if (Ord(C) >= 32) and not CharInSet(C, ['<', '>', ':', '"', '|', '?', '*']) then
+        Clean := Clean + C;
+    Clean := Trim(Clean);
+    while (Clean <> '') and (Clean[Length(Clean)] = '.') do
+      Delete(Clean, Length(Clean), 1);  // Windows drops trailing dots
+    if (Clean = '') or (Clean = '.') or (Clean = '..') then
+      Continue;
+    if Result <> '' then
+      Result := Result + '\';
+    Result := Result + Clean;
+  end;
+end;
+
+/// The files to send for AFiles: files as they are, folders with everything
+/// in them (as "Folder/sub/file"). With limits (> 0) it stops and returns False
+/// as soon as there are more files or bytes than that.
+function ExpandFiles(const AFiles: TArray<string>; ABatch: Cardinal;
+  AMaxCount: Integer; AMaxBytes: Int64; out AItems: TArray<TTxItem>;
+  out ATotal: Int64): Boolean;
+var
+  List: TList<TTxItem>;
+  Over: Boolean;
+
+  procedure AddFile(const APath, ARel: string; ASize: Int64);
+  var
+    It: TTxItem;
+  begin
+    It.Path := APath;
+    It.Rel := ARel;
+    It.Size := ASize;
+    It.Batch := ABatch;
+    List.Add(It);
+    Inc(ATotal, ASize);
+    if ((AMaxCount > 0) and (List.Count > AMaxCount)) or
+       ((AMaxBytes > 0) and (ATotal > AMaxBytes)) then
+      Over := True;
+  end;
+
+  procedure AddDir(const ADir, ARel: string);
+  var
+    SR: TSearchRec;
+  begin
+    if FindFirst(IncludeTrailingPathDelimiter(ADir) + '*', faAnyFile, SR) <> 0 then
+      Exit;
+    try
+      repeat
+        if Over then
+          Exit;
+        if (SR.Name = '.') or (SR.Name = '..') then
+          Continue;
+        if (SR.Attr and faDirectory) <> 0 then
+        begin
+          // Not into links to other folders (they can loop)
+          if (SR.Attr and FILE_ATTRIBUTE_REPARSE_POINT) = 0 then
+            AddDir(IncludeTrailingPathDelimiter(ADir) + SR.Name, ARel + '/' + SR.Name);
+        end
+        else
+          AddFile(IncludeTrailingPathDelimiter(ADir) + SR.Name, ARel + '/' + SR.Name,
+            SR.Size);
+      until FindNext(SR) <> 0;
+    finally
+      FindClose(SR);
+    end;
+  end;
+
+var
+  F: string;
+  SR: TSearchRec;
+begin
+  ATotal := 0;
+  Over := False;
+  List := TList<TTxItem>.Create;
+  try
+    for F in AFiles do
+    begin
+      if Over then
+        Break;
+      if DirectoryExists(F) then
+        AddDir(ExcludeTrailingPathDelimiter(F),
+          ExtractFileName(ExcludeTrailingPathDelimiter(F)))
+      else if FindFirst(F, faAnyFile, SR) = 0 then
+      begin
+        FindClose(SR);
+        AddFile(F, ExtractFileName(F), SR.Size);
+      end;
+    end;
+    AItems := List.ToArray;
+  finally
+    List.Free;
+  end;
+  Result := not Over;
 end;
 
 { TToolsForm }
@@ -391,7 +547,7 @@ begin
       Len := DragQueryFile(Msg.Drop, I, nil, 0);
       SetLength(Name, Len);
       DragQueryFile(Msg.Drop, I, PChar(Name), Len + 1);
-      if FileExists(Name) then
+      if FileExists(Name) or DirectoryExists(Name) then
         Files := Files + [Name];
     end;
   finally
@@ -413,7 +569,9 @@ begin
   FPartnerID := APartnerID;
   FPartnerName := APartnerName;
   FParts := TDictionary<Byte, TBytes>.Create;
-  FSendQueue := TList<string>.Create;
+  FSendQueue := TList<TTxItem>.Create;
+  FImgIn := TMemoryStream.Create;
+  FNextClipBatch := 1;
   FRx := TObjectDictionary<Cardinal, TRxFile>.Create([doOwnsValues]);
   FNextFileID := 1;
   FPrimary := 0;
@@ -447,6 +605,7 @@ begin
   for I := 0 to High(FThumbs) do
     FThumbs[I].Free;
   FHelperPic.Free;
+  FImgIn.Free;
   FSendQueue.Free;
   FParts.Free;
   if FForm <> nil then
@@ -498,14 +657,21 @@ end;
 
 procedure TSessionTools.SendFiles(const AFiles: TArray<string>);
 var
+  Items: TArray<TTxItem>;
+  It: TTxItem;
+  Total: Int64;
   F: string;
 begin
+  // Folders go with everything in them; the other PC makes the same folders
+  ExpandFiles(AFiles, 0, 0, 0, Items, Total);
+  for It in Items do
+    FSendQueue.Add(It);
   for F in AFiles do
-    if FileExists(F) then
-    begin
-      FSendQueue.Add(F);
+    if DirectoryExists(F) then
+      Note('Queued to send: folder ' + ExtractFileName(ExcludeTrailingPathDelimiter(F)),
+        False)
+    else if FileExists(F) then
       Note('Queued to send: ' + ExtractFileName(F), False);
-    end;
 end;
 
 procedure TSessionTools.Announce;
@@ -611,16 +777,32 @@ begin
     mkClipboard:
       begin
         Whole(AMsg, Text, Done);
-        if Done and ((FForm = nil) or FForm.ShareClipboard) then
+        if Done and ShareOn then
           try
             FLastClip := Text;
             Clipboard.AsText := Text;
+            MarkClipSet;
           except
             // the clipboard is busy in another program: skip this one
           end;
       end;
+    mkClipImage:
+      GotClipImage(AMsg);
+    mkClipFiles:
+      GotClipFiles(AMsg.Data);
+    mkClipFetch:
+      GotClipFetch(AMsg.Data);
+    mkClipFilesDone:
+      GotClipDone(AMsg.Data);
+    mkFileRefuse:
+      GotFileRefuse(AMsg.Data);
     mkFileOffer:
       GotFileOffer(AMsg.Data);
+    mkClipFileOffer:
+      if Length(AMsg.Data) >= 16 then
+        StartReceive(PCardinal(@AMsg.Data[0])^, PInt64(@AMsg.Data[4])^,
+          PCardinal(@AMsg.Data[12])^,
+          TEncoding.UTF8.GetString(AMsg.Data, 16, Length(AMsg.Data) - 16));
     mkFileData:
       GotFileData(AMsg.Data);
     mkFileEnd:
@@ -721,15 +903,68 @@ begin
     Msg.Result := DefWindowProc(FClipWnd, Msg.Msg, Msg.WParam, Msg.LParam);
 end;
 
+function TSessionTools.ShareOn: Boolean;
+begin
+  Result := (FForm = nil) or FForm.ShareClipboard;
+end;
+
+procedure TSessionTools.MarkClipSet;
+begin
+  // The change we just made comes back as WM_CLIPBOARDUPDATE: not shared back
+  FClipSeq := GetClipboardSequenceNumber;
+end;
+
 procedure TSessionTools.ClipboardChanged;
 var
   Text: string;
+  Files: TArray<string>;
+  H: THandle;
+  N, I, Len: Integer;
+  Name: string;
+  HasFiles, HasText, HasPic: Boolean;
 begin
-  if (FForm <> nil) and not FForm.ShareClipboard then
+  if not ShareOn then
     Exit;
+  if (FClipSeq <> 0) and (GetClipboardSequenceNumber = FClipSeq) then
+    Exit;  // what the other PC just sent us (no ping-pong)
   try
-    if not Clipboard.HasFormat(CF_UNICODETEXT) then
+    HasFiles := Clipboard.HasFormat(CF_HDROP);
+    HasText := Clipboard.HasFormat(CF_UNICODETEXT);
+    HasPic := Clipboard.HasFormat(CF_BITMAP);
+    // Files copied in Explorer: their names, the files follow on request
+    if HasFiles then
+    begin
+      Clipboard.Open;
+      try
+        H := Clipboard.GetAsHandle(CF_HDROP);
+        if H <> 0 then
+        begin
+          N := DragQueryFile(HDROP(H), $FFFFFFFF, nil, 0);
+          for I := 0 to N - 1 do
+          begin
+            Len := DragQueryFile(HDROP(H), I, nil, 0);
+            SetLength(Name, Len);
+            DragQueryFile(HDROP(H), I, PChar(Name), Len + 1);
+            if FileExists(Name) or DirectoryExists(Name) then
+              Files := Files + [Name];
+          end;
+        end;
+      finally
+        Clipboard.Close;
+      end;
+      if Length(Files) > 0 then
+      begin
+        SendClipFiles(Files);
+        Exit;
+      end;
+    end;
+    // Text before a picture: programs such as Excel put both on the clipboard
+    if not HasText then
+    begin
+      if HasPic then
+        SendClipImage;
       Exit;
+    end;
     Text := Clipboard.AsText;
   except
     Exit;  // busy; the next change will be shared
@@ -738,6 +973,270 @@ begin
     Exit;  // nothing, or what the other PC just sent us (no ping-pong)
   FLastClip := Text;
   FChannel.PostText(mkClipboard, Text);
+end;
+
+procedure TSessionTools.SendClipImage;
+var
+  Bmp: TBitmap;
+  Png: TPngImage;
+  Stream: TBytesStream;
+begin
+  Bmp := TBitmap.Create;
+  Png := TPngImage.Create;
+  Stream := TBytesStream.Create;
+  try
+    try
+      Bmp.Assign(Clipboard);
+      if (Bmp.Width <= 0) or (Bmp.Height <= 0) or
+         (Int64(Bmp.Width) * Bmp.Height > MaxClipPixels) then
+        Exit;
+      Bmp.PixelFormat := pf24bit;  // the alpha of clipboard pictures is unreliable
+      Png.Assign(Bmp);
+      Png.SaveToStream(Stream);
+    except
+      Exit;  // not a picture we can read, or the clipboard is busy
+    end;
+    if (Stream.Size = 0) or (Stream.Size > MaxClipImage) then
+      Exit;
+    // A newer picture replaces one still being sent: end the old one early
+    // (the other PC cannot read a cut-short picture and skips it)
+    if (FImgPos > 0) and (FImgPos < Length(FImgOut)) then
+      FChannel.Post(mkClipImage, nil, False);
+    FImgOut := Copy(Stream.Bytes, 0, Stream.Size);
+    FImgPos := 0;
+    Note(Format('Copied picture shared (%s)', [SizeText(Length(FImgOut))]), False);
+  finally
+    Stream.Free;
+    Png.Free;
+    Bmp.Free;
+  end;
+end;
+
+procedure TSessionTools.GotClipImage(const AMsg: TChannelMsg);
+var
+  Png: TPngImage;
+  Bmp: TBitmap;
+begin
+  if not FImgInBusy then
+  begin
+    FImgInBusy := True;
+    FImgInOk := True;
+    FImgIn.Clear;
+  end;
+  if FImgInOk then
+    if FImgIn.Size + Length(AMsg.Data) > MaxClipImage then
+    begin
+      FImgInOk := False;  // too large: skip the rest of it
+      FImgIn.Clear;
+    end
+    else if Length(AMsg.Data) > 0 then
+      FImgIn.WriteBuffer(AMsg.Data[0], Length(AMsg.Data));
+  if AMsg.More then
+    Exit;
+  FImgInBusy := False;
+  try
+    if FImgInOk and ShareOn and (FImgIn.Size > 0) then
+    begin
+      Png := TPngImage.Create;
+      Bmp := TBitmap.Create;
+      try
+        try
+          FImgIn.Position := 0;
+          Png.LoadFromStream(FImgIn);
+          Bmp.Assign(Png);
+          Clipboard.Assign(Bmp);
+          MarkClipSet;
+        except
+          // cut short (a newer one came), damaged, or the clipboard is busy
+        end;
+      finally
+        Bmp.Free;
+        Png.Free;
+      end;
+    end;
+  finally
+    FImgIn.Clear;
+  end;
+end;
+
+procedure TSessionTools.SendClipFiles(const AFiles: TArray<string>);
+var
+  Items: TArray<TTxItem>;
+  Total: Int64;
+  Names: string;
+  F: string;
+  Data, NameBytes: TBytes;
+  Count: Cardinal;
+begin
+  if not ExpandFiles(AFiles, FNextClipBatch, MaxClipFiles, MaxClipBytes, Items,
+    Total) then
+  begin
+    FClipOffer := nil;
+    Note(Format('The copied files are too many or too large to share through the ' +
+      'clipboard (at most %d files, %s). Drag them onto the session window instead.',
+      [MaxClipFiles, SizeText(MaxClipBytes)]), False);
+    Exit;
+  end;
+  if Length(Items) = 0 then
+    Exit;  // only empty folders
+  FClipOfferBatch := FNextClipBatch;
+  Inc(FNextClipBatch);
+  FClipOffer := Items;
+  Names := '';
+  for F in AFiles do
+  begin
+    if Names <> '' then
+      Names := Names + #10;
+    Names := Names + ExtractFileName(ExcludeTrailingPathDelimiter(F));
+  end;
+  NameBytes := TEncoding.UTF8.GetBytes(Names);
+  Count := Length(Items);
+  SetLength(Data, 16 + Length(NameBytes));
+  Move(FClipOfferBatch, Data[0], 4);
+  Move(Total, Data[4], 8);
+  Move(Count, Data[12], 4);
+  if Length(NameBytes) > 0 then
+    Move(NameBytes[0], Data[16], Length(NameBytes));
+  FChannel.PostBytes(mkClipFiles, Data);
+end;
+
+function TSessionTools.ClipFolder: string;
+var
+  Base: string;
+  Dir: string;
+begin
+  if FClipDir = '' then
+  begin
+    Base := TPath.Combine(TPath.GetTempPath, 'Reach Out\Clipboard');
+    // Copied files of earlier sessions are pasted by now: clear those over a day old
+    try
+      if DirectoryExists(Base) then
+        for Dir in TDirectory.GetDirectories(Base) do
+          if Now - TDirectory.GetLastWriteTime(Dir) > 1 then
+            TDirectory.Delete(Dir, True);
+    except
+      // in use or gone: they are cleared another time
+    end;
+    FClipDir := TPath.Combine(Base, FormatDateTime('yyyymmdd-hhnnss-zzz', Now) +
+      '-' + IntToStr(Random(100000)));
+  end;
+  Result := FClipDir;
+end;
+
+procedure TSessionTools.GotClipFiles(const AData: TBytes);
+var
+  Batch, Count: Cardinal;
+  Total: Int64;
+  Part, Root: string;
+begin
+  if (Length(AData) < 16) or not ShareOn then
+    Exit;
+  Move(AData[0], Batch, 4);
+  Move(AData[4], Total, 8);
+  Move(AData[12], Count, 4);
+  if (Count > MaxClipFiles) or (Total > MaxClipBytes) then
+    Exit;  // more than we take this way
+  FClipRoots := nil;
+  for Part in TEncoding.UTF8.GetString(AData, 16, Length(AData) - 16).Split([#10]) do
+  begin
+    Root := SafeRelPath(Part);
+    if (Root <> '') and (Pos('\', Root) = 0) then
+      FClipRoots := FClipRoots + [Root];
+  end;
+  if Length(FClipRoots) = 0 then
+    Exit;
+  FClipWantBatch := Batch;
+  try
+    ForceDirectories(TPath.Combine(ClipFolder, IntToStr(Batch)));
+  except
+    Exit;
+  end;
+  FChannel.Post(mkClipFetch, TBytes.Create(Byte(Batch), Byte(Batch shr 8),
+    Byte(Batch shr 16), Byte(Batch shr 24)));
+  Note(Format('Getting %d copied file(s) from the other PC (%s)...',
+    [Count, SizeText(Total)]), False);
+end;
+
+procedure TSessionTools.GotClipFetch(const AData: TBytes);
+var
+  Batch: Cardinal;
+  It: TTxItem;
+begin
+  if Length(AData) < 4 then
+    Exit;
+  Move(AData[0], Batch, 4);
+  if (Batch <> FClipOfferBatch) or (Length(FClipOffer) = 0) then
+    Exit;  // copied over meanwhile: the newer batch is offered instead
+  for It in FClipOffer do
+    FSendQueue.Add(It);
+  // The end marker: tells the other PC to put the files on its clipboard
+  It.Path := '';
+  It.Rel := '';
+  It.Size := 0;
+  It.Batch := Batch;
+  FSendQueue.Add(It);
+  FClipOffer := nil;
+end;
+
+procedure TSessionTools.GotClipDone(const AData: TBytes);
+var
+  Batch: Cardinal;
+  Dir, Root, P: string;
+  Paths: TArray<string>;
+  Size, Ofs: Integer;
+  H: HGLOBAL;
+  Ptr: PByte;
+  Hdr: TDropFilesHdr;
+begin
+  if Length(AData) < 4 then
+    Exit;
+  Move(AData[0], Batch, 4);
+  if (Batch <> FClipWantBatch) or not ShareOn then
+    Exit;  // something newer was copied meanwhile
+  Dir := TPath.Combine(ClipFolder, IntToStr(Batch));
+  for Root in FClipRoots do
+  begin
+    P := TPath.Combine(Dir, Root);
+    if FileExists(P) or DirectoryExists(P) then
+      Paths := Paths + [P];
+  end;
+  if Length(Paths) = 0 then
+    Exit;
+  // CF_HDROP: the header, then the names (UTF-16, each ends with #0), then #0
+  Size := SizeOf(Hdr);
+  for P in Paths do
+    Inc(Size, (Length(P) + 1) * SizeOf(Char));
+  Inc(Size, SizeOf(Char));
+  H := GlobalAlloc(GMEM_MOVEABLE or GMEM_ZEROINIT, Size);
+  if H = 0 then
+    Exit;
+  Ptr := GlobalLock(H);
+  if Ptr = nil then
+  begin
+    GlobalFree(H);
+    Exit;
+  end;
+  try
+    FillChar(Hdr, SizeOf(Hdr), 0);
+    Hdr.pFiles := SizeOf(Hdr);
+    Hdr.fWide := True;
+    Move(Hdr, Ptr^, SizeOf(Hdr));
+    Ofs := SizeOf(Hdr);
+    for P in Paths do
+    begin
+      Move(PChar(P)^, (Ptr + Ofs)^, Length(P) * SizeOf(Char));
+      Inc(Ofs, (Length(P) + 1) * SizeOf(Char));  // GMEM_ZEROINIT wrote the #0
+    end;
+  finally
+    GlobalUnlock(H);
+  end;
+  try
+    Clipboard.SetAsHandle(CF_HDROP, H);  // the clipboard owns H now
+    MarkClipSet;
+    Note('Copied files from the other PC are ready: paste them with Ctrl+V.', False);
+  except
+    GlobalFree(H);  // the clipboard is busy: skip this one
+  end;
 end;
 
 { Files }
@@ -753,35 +1252,64 @@ var
   Data: TBytes;
   Name: TBytes;
   N: Integer;
+  It: TTxItem;
 begin
-  if FTx = nil then
+  while FTx = nil do
   begin
     if FSendQueue.Count = 0 then
       Exit;
-    FTxName := FSendQueue[0];
+    It := FSendQueue[0];
     FSendQueue.Delete(0);
+    if It.Path = '' then
+    begin
+      // End of a clipboard batch (in order, so after its last file)
+      SetLength(Data, 4);
+      Move(It.Batch, Data[0], 4);
+      FChannel.Post(mkClipFilesDone, Data);
+      Continue;
+    end;
+    FTxName := It.Path;
+    FTxRel := It.Rel;
+    FTxBatch := It.Batch;
     try
       FTx := TFileStream.Create(FTxName, fmOpenRead or fmShareDenyWrite);
     except
-      on E: Exception do
-      begin
-        Note('Could not open ' + ExtractFileName(FTxName) + ': ' + E.Message);
-        Exit;
+      try
+        // a file another program has open for writing: read it anyway
+        FTx := TFileStream.Create(FTxName, fmOpenRead or fmShareDenyNone);
+      except
+        on E: Exception do
+        begin
+          Note('Could not open ' + ExtractFileName(FTxName) + ': ' + E.Message);
+          Continue;
+        end;
       end;
     end;
     FTxID := FNextFileID;
     Inc(FNextFileID);
     FTxSize := FTx.Size;
     FTxDone := 0;
-    Name := TEncoding.UTF8.GetBytes(ExtractFileName(FTxName));
-    SetLength(Data, 12 + Length(Name));
-    Move(FTxID, Data[0], 4);
-    Move(FTxSize, Data[4], 8);
-    if Length(Name) > 0 then
-      Move(Name[0], Data[12], Length(Name));
-    FChannel.Post(mkFileOffer, Data);
-    Note(Format('Sending %s (%s)...', [ExtractFileName(FTxName), SizeText(FTxSize)]),
-      False);
+    Name := TEncoding.UTF8.GetBytes(FTxRel);
+    if FTxBatch = 0 then
+    begin
+      SetLength(Data, 12 + Length(Name));
+      Move(FTxID, Data[0], 4);
+      Move(FTxSize, Data[4], 8);
+      if Length(Name) > 0 then
+        Move(Name[0], Data[12], Length(Name));
+      FChannel.Post(mkFileOffer, Data);
+      Note(Format('Sending %s (%s)...', [FTxRel, SizeText(FTxSize)]), False);
+    end
+    else
+    begin
+      SetLength(Data, 16 + Length(Name));
+      Move(FTxID, Data[0], 4);
+      Move(FTxSize, Data[4], 8);
+      Move(FTxBatch, Data[12], 4);
+      if Length(Name) > 0 then
+        Move(Name[0], Data[16], Length(Name));
+      FChannel.Post(mkClipFileOffer, Data);
+    end;
   end;
   // Keep a modest number of pieces in flight; the channel paces the rest
   while (FTx <> nil) and (FChannel.Backlog < FileBacklog) do
@@ -802,10 +1330,30 @@ begin
       FChannel.Post(mkFileEnd, Data);
       FreeAndNil(FTx);
       Inc(FFilesSent);
-      Note('Sent ' + ExtractFileName(FTxName), False);
+      if FTxBatch = 0 then
+        Note('Sent ' + FTxRel, False);
       if FForm <> nil then
         FForm.SetProgress('');
     end;
+  end;
+end;
+
+procedure TSessionTools.PumpImage;
+var
+  Len: Integer;
+begin
+  // The clipboard picture, a few parts at a time, so chat and files keep moving
+  while (FImgPos < Length(FImgOut)) and (FChannel.Backlog < FileBacklog) do
+  begin
+    Len := Min(MsgPayload, Length(FImgOut) - FImgPos);
+    FChannel.Post(mkClipImage, Copy(FImgOut, FImgPos, Len),
+      FImgPos + Len < Length(FImgOut));
+    Inc(FImgPos, Len);
+  end;
+  if (FImgOut <> nil) and (FImgPos >= Length(FImgOut)) then
+  begin
+    FImgOut := nil;
+    FImgPos := 0;
   end;
 end;
 
@@ -813,31 +1361,56 @@ procedure TSessionTools.GotFileOffer(const AData: TBytes);
 var
   ID: Cardinal;
   Size: Int64;
-  Name, Path, Base, Ext: string;
-  N: Integer;
-  F: TRxFile;
 begin
   if Length(AData) < 12 then
     Exit;
   Move(AData[0], ID, 4);
   Move(AData[4], Size, 8);
-  Name := TEncoding.UTF8.GetString(AData, 12, Length(AData) - 12);
-  // Only a plain file name: never a path the sender chose
-  Name := ExtractFileName(StringReplace(Name, '/', '\', [rfReplaceAll]));
-  if (Name = '') or (Name = '.') or (Name = '..') then
-    Name := 'file';
-  Path := TPath.Combine(ReceiveFolder, Name);
-  Base := TPath.GetFileNameWithoutExtension(Name);
-  Ext := ExtractFileExt(Name);
-  N := 2;
-  while FileExists(Path) do
+  StartReceive(ID, Size, 0, TEncoding.UTF8.GetString(AData, 12, Length(AData) - 12));
+end;
+
+procedure TSessionTools.StartReceive(AID: Cardinal; ASize: Int64; ABatch: Cardinal;
+  const ARel: string);
+var
+  Rel, Name, Dir, Path, Base, Ext: string;
+  N: Integer;
+  F: TRxFile;
+begin
+  // Only a path inside our folder: never one the sender chose
+  Rel := SafeRelPath(ARel);
+  if Rel = '' then
+    Rel := 'file';
+  if ABatch = 0 then
+    Dir := ReceiveFolder
+  else
   begin
-    Path := TPath.Combine(ReceiveFolder, Format('%s (%d)%s', [Base, N, Ext]));
-    Inc(N);
+    if (ABatch <> FClipWantBatch) or not ShareOn then
+      Exit;  // not asked for (any more): its data and end are ignored
+    Dir := TPath.Combine(ClipFolder, IntToStr(ABatch));
+  end;
+  Path := TPath.Combine(Dir, Rel);
+  Name := ExtractFileName(Path);
+  try
+    ForceDirectories(ExtractFileDir(Path));
+  except
+    // the file cannot be made either: said below
+  end;
+  if ABatch = 0 then
+  begin
+    // Never over a file that is there already
+    Base := TPath.Combine(ExtractFileDir(Path), TPath.GetFileNameWithoutExtension(Name));
+    Ext := ExtractFileExt(Name);
+    N := 2;
+    while FileExists(Path) do
+    begin
+      Path := Format('%s (%d)%s', [Base, N, Ext]);
+      Inc(N);
+    end;
   end;
   F := TRxFile.Create;
   F.Path := Path;
-  F.Size := Size;
+  F.Size := ASize;
+  F.Batch := ABatch;
   try
     F.Stream := TFileStream.Create(Path, fmCreate);
   except
@@ -848,8 +1421,10 @@ begin
       Exit;
     end;
   end;
-  FRx.AddOrSetValue(ID, F);
-  Note(Format('Receiving %s (%s)...', [Name, SizeText(Size)]));
+  FRx.AddOrSetValue(AID, F);
+  if ABatch = 0 then
+    Note(Format('Receiving %s (%s)...', [StringReplace(Rel, '\', '/', [rfReplaceAll]),
+      SizeText(ASize)]));
 end;
 
 procedure TSessionTools.GotFileData(const AData: TBytes);
@@ -907,7 +1482,8 @@ begin
   else
   begin
     Inc(FFilesReceived);
-    Note('Received ' + Name + ' (in Downloads\Reach Out)');
+    if F.Batch = 0 then
+      Note('Received ' + Name + ' (in Downloads\Reach Out)');
   end;
   FRx.Remove(ID);  // frees F
   if FForm <> nil then
@@ -917,6 +1493,7 @@ end;
 procedure TSessionTools.Tick;
 begin
   PumpFiles;
+  PumpImage;
   ReportProgress;
   // Host: fresh little pictures of the screens every 1.5 s while the helper
   // shows them (and not while a file transfer fills the link)
@@ -1058,17 +1635,35 @@ begin
 end;
 
 procedure TSessionTools.ReportProgress;
+var
+  F, Rx: TRxFile;
+  Left: Integer;
+  It: TTxItem;
 begin
   if not Assigned(FOnSendProgress) then
     Exit;
-  if FTx <> nil then
+  Rx := nil;
+  for F in FRx.Values do
+    if (F.Size > 0) and ((Rx = nil) or (F.Done < Rx.Done)) then
+      Rx := F;
+  if (FTx <> nil) or (Rx <> nil) then
   begin
     if TThread.GetTickCount64 - FLastSendProgress < 150 then
       Exit;
     FLastSendProgress := TThread.GetTickCount64;
     FProgressShown := True;
-    FOnSendProgress(Self, ExtractFileName(FTxName), FTxDone, FTxSize,
-      FSendQueue.Count);
+    if FTx <> nil then
+    begin
+      Left := 0;
+      for It in FSendQueue do
+        if It.Path <> '' then
+          Inc(Left);
+      FOnSendProgress(Self, FTxRel, FTxDone, FTxSize, Left);
+    end
+    else
+      // Receiving: the name starts with "Receiving " (the viewer shows it as is)
+      FOnSendProgress(Self, 'Receiving ' + ExtractFileName(Rx.Path), Rx.Done,
+        Rx.Size, FRx.Count - 1);
   end
   else if FProgressShown and (FSendQueue.Count = 0) then
   begin
@@ -1077,19 +1672,54 @@ begin
   end;
 end;
 
+procedure TSessionTools.GotFileRefuse(const AData: TBytes);
+var
+  ID: Cardinal;
+begin
+  if Length(AData) < 4 then
+    Exit;
+  Move(AData[0], ID, 4);
+  if (FTx = nil) or (ID <> FTxID) then
+    Exit;
+  // The person on the other PC cancelled: stop this file and the queued ones
+  FreeAndNil(FTx);
+  FSendQueue.Clear;
+  Note('The other PC cancelled ' + FTxRel, False);
+  if FForm <> nil then
+    FForm.SetProgress('');
+end;
+
 procedure TSessionTools.CancelSend;
 var
   Data: TBytes;
+  ID: Cardinal;
+  F: TRxFile;
 begin
   FSendQueue.Clear;
+  // Files coming in stop too: the other PC is asked to stop sending them
+  for ID in FRx.Keys.ToArray do
+  begin
+    F := FRx[ID];
+    FreeAndNil(F.Stream);
+    System.SysUtils.DeleteFile(F.Path);
+    SetLength(Data, 4);
+    Move(ID, Data[0], 4);
+    FChannel.Post(mkFileRefuse, Data);
+    Note('Cancelled receiving ' + ExtractFileName(F.Path), False);
+    FRx.Remove(ID);
+  end;
   if FTx = nil then
+  begin
+    if FForm <> nil then
+      FForm.SetProgress('');
     Exit;
+  end;
   // The other PC deletes the part it already has
   SetLength(Data, 4);
   Move(FTxID, Data[0], 4);
   FChannel.Post(mkFileCancel, Data);
   FreeAndNil(FTx);
-  Note('Cancelled sending ' + ExtractFileName(FTxName), False);
+  Note('Cancelled sending ' + FTxRel, False);
   if FForm <> nil then
     FForm.SetProgress('');
 end;

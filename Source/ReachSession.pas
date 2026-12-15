@@ -59,15 +59,28 @@ type
     FHasHeldDown: Boolean;
     FLastCapture: Cardinal;  // timeGetTime of the last capture, for the fps cap
     FFineTimers: Boolean;    // timeBeginPeriod(1) is active for this session
-    // 60 or 30 frames a second, chosen by what the link and this PC manage
-    // (CheckFrameRate): 60 first, 30 when frames pile up or encoding is slow
-    F60: Boolean;
+    // Frame rate level, chosen by what the link and this PC manage
+    // (CheckFrameRate): 0 = 30 a second, 1 = 60 (the start), 2 = FTopFps (up
+    // to 120, gaming mode only, and only once 60 runs cleanly)
+    FLevel: Integer;
     FRateWhy: string;        // CheckFrameRate's last look, for the heartbeat line
     FFrameGapMs: Cardinal;   // at least this long between two captures
-    F60Since: UInt64;        // when 60 last started
-    FRetry60At: UInt64;      // at 30: not back to 60 before this tick
-    FRetryDelayMs: Cardinal; // how long to stay at 30 after the next drop
-    FBad60, FGood30: Integer;  // checks in a row that call for a change
+    FLevelSince: UInt64;     // when the current level started
+    FRetryUpAt: UInt64;      // after a drop: not up again before this tick
+    FRetryDelayMs: Cardinal; // how long to stay down after the next drop
+    FBad, FGood: Integer;    // checks in a row that call for a change
+    // Gaming mode (mkGaming): faster pacing, fastest encoder setting, fewer
+    // frames in flight; only on the direct link
+    FGaming: Boolean;
+    FTopFps: Integer;        // highest rate: the screen's refresh rate, at most 120
+    FScreenHz: Integer;
+    FPacer: TObject;         // TGamePacer while gaming mode is on
+    FPointerHidden: Boolean; // a game hid the mouse pointer (told to the viewer)
+    // Viewer side of gaming mode
+    FHostGaming: Integer;    // last mkGaming flags from the host, -1 = none yet
+    FHostGamingTop: Integer; // its top frame rate
+    FRelX, FRelY: Integer;   // raw mouse counts not sent yet (gathered a few ms)
+    FRelSent: Cardinal;      // timeGetTime when counts were last sent
     FStatStart: UInt64;      // this measurement began
     FStatAcked: Integer;     // frames the viewer confirmed
     FStatWanted: Integer;    // capture ticks that were due
@@ -158,7 +171,19 @@ type
     procedure CapturePass;   // one capture tick
     procedure TryCapture(AFromAck: Boolean);
     procedure CheckFrameRate;
-    procedure SetFrameRate(A60: Boolean; const AWhy: string);
+    procedure SetLevel(ALevel: Integer; const AWhy: string);
+    function LevelFps(ALevel: Integer): Integer;
+    function MaxLevel: Integer;
+    function TooSlowMs: Double;
+    function CleanMs: Double;
+    procedure SetGaming(AOn: Boolean);
+    procedure SendGamingState(AExtra: Byte);
+    procedure GamingTick(Sender: TObject);
+    procedure GamingCheck;
+    procedure ViewerGaming(Sender: TObject; AValue: Boolean);
+    procedure ViewerGamingMsg(const AData: TBytes);
+    procedure UpdateViewerGaming;
+    procedure FlushRel;
     procedure ShowFrame(const ABlob: TBytes);
     procedure SendPass;      // drain the current frame's chunks
     procedure CaptureTimer(Sender: TObject);
@@ -303,7 +328,7 @@ var
 implementation
 
 uses
-  System.IniFiles, System.StrUtils, ReachCrypto;
+  Winapi.Messages, System.IniFiles, System.StrUtils, System.Math, ReachCrypto;
 
 const
   RestartLeaveMs = 2500;      // helper: close the session this long after "restarting"
@@ -355,6 +380,7 @@ const
                             // triggers a resend storm (the window-move hang)
   ViewerIntervalMs = 100;
   NackCheckMs = 10;       // how often the viewer looks for a stalled frame
+  RelGatherMs = 3;        // gaming mode: send gathered mouse counts this often
   NackQuietMs = 20;       // no chunk this long while a frame is incomplete: NACK
   ChanIntervalMs = 10;      // chat/clipboard/file messages: send and resend
   ProfileWaitMs = 2000;     // helped PC: wait this long for the helper's profile
@@ -389,6 +415,98 @@ end;
 procedure TSessionGuard.Kill;
 begin
   FAlive := False;
+end;
+
+const
+  GamingTickMs = 2;          // gaming mode: look for a new frame this often
+  GamingFramesInFlight = 3;  // fewer frames queued on the link: less delay
+  GamingCheckTicks = 6;      // ~ every 50-90 ms: pointer hidden? still direct?
+  WM_GAMETICK = WM_APP + 71;
+
+type
+  /// Gaming mode, helped PC: a tick every GamingTickMs on the main thread. A
+  /// WM_TIMER cannot do this: Windows gives it at least 10 ms, and 15.6 ms
+  /// while Reach Out is minimized (as it is during a session). A thread with a
+  /// high-resolution waitable timer (Windows 10 1803 and later) is not held
+  /// back that way; it posts a message, at most one waiting at a time.
+  TGamePacer = class(TThread)
+  private
+    FWnd: HWND;
+    FPending: Integer;
+    FOnTick: TNotifyEvent;
+    procedure WndProc(var Msg: TMessage);
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(AOnTick: TNotifyEvent);
+    destructor Destroy; override;
+  end;
+
+constructor TGamePacer.Create(AOnTick: TNotifyEvent);
+begin
+  inherited Create(True);
+  FOnTick := AOnTick;
+  FWnd := AllocateHWnd(WndProc);
+  Priority := tpHigher;
+  Start;
+end;
+
+destructor TGamePacer.Destroy;
+begin
+  Terminate;
+  WaitFor;
+  DeallocateHWnd(FWnd);
+  inherited;
+end;
+
+procedure TGamePacer.Execute;
+const
+  CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = $00000002;
+  TIMER_ALL_ACCESS = $001F0003;
+var
+  Timer: THandle;
+  Due: TLargeInteger;
+begin
+  Timer := CreateWaitableTimerEx(nil, nil, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+    TIMER_ALL_ACCESS);
+  if Timer = 0 then  // older Windows: a normal one (1 ms with timeBeginPeriod)
+    Timer := CreateWaitableTimer(nil, False, nil);
+  try
+    while not Terminated do
+    begin
+      if Timer <> 0 then
+      begin
+        Due := -GamingTickMs * 10000;  // relative, in 100 ns steps
+        if SetWaitableTimer(Timer, Due, 0, nil, nil, False) then
+          WaitForSingleObject(Timer, 50)
+        else
+          Sleep(1);
+      end
+      else
+        Sleep(1);
+      if not Terminated and (InterlockedCompareExchange(FPending, 1, 0) = 0) then
+        PostMessage(FWnd, WM_GAMETICK, 0, 0);
+    end;
+  finally
+    if Timer <> 0 then
+      CloseHandle(Timer);
+  end;
+end;
+
+procedure TGamePacer.WndProc(var Msg: TMessage);
+begin
+  if Msg.Msg = WM_GAMETICK then
+  begin
+    InterlockedExchange(FPending, 0);
+    try
+      if Assigned(FOnTick) then
+        FOnTick(Self);
+    except
+      // a failed capture must not stop the pacing
+    end;
+  end
+  else
+    Msg.Result := DefWindowProc(FWnd, Msg.Msg, Msg.WParam, Msg.LParam);
 end;
 
 function NewTimer(AInterval: Cardinal; AHandler: TNotifyEvent): TTimer;
@@ -459,6 +577,7 @@ begin
   begin
     FViewerMode := -1;
     FViewerAdmin := -1;
+    FHostGaming := -1;
     FFrameRx := TFrameReceiver.Create;
     FFrameRx2 := TFrameWindowReceiver.Create;
     FInputTx := TInputSender.Create;
@@ -472,6 +591,7 @@ begin
     FViewer.OnSendFiles := ViewerSendFiles;
     FViewer.OnPickScreen := ViewerPickScreen;
     FViewer.OnRestart := ViewerRestart;
+    FViewer.OnGaming := ViewerGaming;
     if Assigned(GViewerHost) then
       GViewerHost(FViewer, FormatReachID(FClient.PartnerID))  // into a tab
     else
@@ -491,10 +611,12 @@ begin
     // One frame at a time until the helper's PC says it takes more (mkCaps)
     FFrameTx := TFrameWindowSender.Create;
     FFrameTx.MaxInFlight := MaxFramesInFlight;
-    F60 := True;
+    FLevel := 1;
     FFrameGapMs := Gap60Ms;
-    F60Since := TThread.GetTickCount64;
+    FLevelSince := TThread.GetTickCount64;
     FRetryDelayMs := FirstRetry60Ms;
+    FTopFps := 60;
+    FScreenHz := 60;
     FInputRx := TInputReceiver.Create;
     FTxLock := TCriticalSection.Create;
     // Wait briefly for the helper's name and picture, so the question can show
@@ -582,6 +704,8 @@ begin
   FDecoder.Free;
   FAudioCap.Free;
   FPlayer.Free;
+  FPacer.Free;      // gaming mode's thread first: its ticks use the capturer
+  FPacer := nil;
   FCaptureTimer.Free;
   FSendTimer.Free;
   RestoreWallpaper;  // put the person's wallpaper back
@@ -707,6 +831,7 @@ begin
   if Assigned(FOnAllowed) then
     FOnAllowed(Self);  // e.g. the main window gets out of the way
   FTools.Announce;  // tell the helper this PC's name and screens
+  SendGamingState(0);  // and that this PC has gaming mode (an older one says nothing)
   // What the helper sent before the person allowed it (e.g. a chat line)
   for Msg in FEarly do
     ChannelMsg(Msg);
@@ -829,7 +954,8 @@ begin
   end;
   // As SYSTEM at the sign-in screen: no chat, clipboard, files or elevation
   if not FIsViewer and GLogonMode and (Msg.Kind in [mkChat, mkClipboard,
-    mkFileOffer, mkFileData, mkFileEnd, mkFileCancel, mkElevate]) then
+    mkFileOffer, mkFileData, mkFileEnd, mkFileCancel, mkElevate, mkClipImage,
+    mkClipFiles, mkClipFetch, mkClipFileOffer, mkClipFilesDone, mkFileRefuse]) then
     Exit;
   if Msg.Kind = mkCaps then
   begin
@@ -871,6 +997,13 @@ begin
       if not FAudioOn then
         FreeAndNil(FAudioCap);
     end;
+  end
+  else if Msg.Kind = mkGaming then
+  begin
+    if FIsViewer then
+      ViewerGamingMsg(Msg.Data)
+    else if Length(Msg.Data) >= 1 then
+      SetGaming(Msg.Data[0] <> 0);
   end
   else if Msg.Kind in [mkProbe, mkProbeResult] then
     ProbeMsg(Msg)
@@ -1010,23 +1143,34 @@ begin
 end;
 
 procedure TReachSession.HostReplay(const AEvent: TInputEvent);
+var
+  Vk: Integer;
+  Down: Boolean;
 begin
   // Ctrl+Alt+End from the helper means Ctrl+Alt+Del here (the helper's own
-  // Windows keeps the real Ctrl+Alt+Del for itself)
-  if AEvent.Kind in [ikKeyDown, ikKeyUp] then
-    case AEvent.Data of
+  // Windows keeps the real Ctrl+Alt+Del for itself). Gaming mode sends keys
+  // by scan code, with the virtual key in X.
+  if AEvent.Kind in [ikKeyDown, ikKeyUp, ikScanDown, ikScanUp] then
+  begin
+    if AEvent.Kind in [ikKeyDown, ikKeyUp] then
+      Vk := AEvent.Data
+    else
+      Vk := AEvent.X;
+    Down := AEvent.Kind in [ikKeyDown, ikScanDown];
+    case Vk of
       VK_CONTROL, VK_LCONTROL, VK_RCONTROL:
-        FCtrlDown := AEvent.Kind = ikKeyDown;
+        FCtrlDown := Down;
       VK_MENU, VK_LMENU, VK_RMENU:
-        FAltDown := AEvent.Kind = ikKeyDown;
+        FAltDown := Down;
       VK_END:
         if FCtrlDown and FAltDown then
         begin
-          if AEvent.Kind = ikKeyDown then
+          if Down then
             SendCtrlAltDel;
           Exit;  // not passed on as End
         end;
     end;
+  end;
   // A press on Reach's own window (its minimize, close or title bar) makes
   // Windows wait for the release inside Reach's own main thread. But that thread
   // is also the one that receives and replays the helper's input, so the release
@@ -1060,9 +1204,11 @@ begin
   Inc(FModeTicks);
   if FModeTicks mod HeartbeatTicks = 0 then  // ~ every 2 s, to spot a freeze gap
     DiagLog(Format('host heartbeat tick=%d sent=%d inputs=%d inflight=%d fps=%d mode=%d [%s] (%s)',
-      [FModeTicks, FFramesSent, FInputsRx, FFrameTx.Count, 30 + 30 * Ord(F60),
+      [FModeTicks, FFramesSent, FInputsRx, FFrameTx.Count, LevelFps(FLevel),
        CurrentMode, FCapturer.Diag, FRateWhy]));
   CheckFrameRate;
+  if FGaming then
+    GamingCheck;
   Secure := not UserDesktopActive;
   // Just came back from a UAC prompt or the sign-in/lock screen: the whole screen
   // was redrawn, so take one clean full picture and drop any half-sent frame.
@@ -1128,6 +1274,12 @@ begin
   FLastCapture := T0;
   Blob := CaptureBlob;
   FWantFull := False;
+  // Gaming mode: nothing new on screen yet. With graphics-card capture that
+  // check is cheap, so look again at the next pacer tick (2 ms) instead of a
+  // whole frame time later: the game's next frame goes out the moment it is
+  // there. (GDI capture copies the whole screen each time: keep the gap.)
+  if (Length(Blob) = 0) and FGaming and (FCapturer.Source = 'gpu') then
+    FLastCapture := T0 - FFrameGapMs;
   if Length(Blob) > 0 then
   begin
     Inc(FStatCaptures);
@@ -1182,32 +1334,38 @@ begin
   FRateWhy := Why;
   if FStatCaptures < MinJudgeCaptures then
     // Too few frames to tell: keep the rate and the counts as they are
-  else if F60 then
+  else
   begin
-    if (Blocked > BlockedTooMuch) or (Encode > EncodeTooSlowMs) then
-      Inc(FBad60)
+    // Down a step: frames pile up (the link or the helper's PC cannot keep
+    // up) or capture + encode takes too much of the frame time
+    if (FLevel > 0) and ((Blocked > BlockedTooMuch) or (Encode > TooSlowMs)) then
+      Inc(FBad)
     else
-      FBad60 := 0;
-    if FBad60 >= 2 then
+      FBad := 0;
+    if FBad >= 2 then
     begin
-      SetFrameRate(False, Why);
-      // Try 60 again later, each time a little later
-      FRetry60At := Tick + FRetryDelayMs;
+      SetLevel(FLevel - 1, Why);
+      // Try the higher rate again later, each time a little later
+      FRetryUpAt := Tick + FRetryDelayMs;
       FRetryDelayMs := FRetryDelayMs * 2;
       if FRetryDelayMs > MaxRetry60Ms then
         FRetryDelayMs := MaxRetry60Ms;
     end
-    else if Tick - F60Since > Steady60Ms then
-      FRetryDelayMs := FirstRetry60Ms;  // 60 holds: a later drop waits short again
-  end
-  else
-  begin
-    if (Blocked < BlockedClean) and (Encode < EncodeCleanMs) and (Tick >= FRetry60At) then
-      Inc(FGood30)
     else
-      FGood30 := 0;
-    if FGood30 >= 2 then
-      SetFrameRate(True, Why);
+    begin
+      if (FLevel >= 1) and (Tick - FLevelSince > Steady60Ms) then
+        FRetryDelayMs := FirstRetry60Ms;  // it holds: a later drop waits short again
+      // Up a step: 30 -> 60 after two clean looks; 60 -> the top rate (gaming
+      // mode only) after three, with room to spare in the frame time, because
+      // a steady 60 beats a stuttering 120 (and costs less bandwidth)
+      if (FLevel < MaxLevel) and (Blocked < BlockedClean) and
+         (Encode < CleanMs) and (Tick >= FRetryUpAt) then
+        Inc(FGood)
+      else
+        FGood := 0;
+      if FGood >= 2 + FLevel then
+        SetLevel(FLevel + 1, Why);
+    end;
   end;
   FStatStart := Tick;
   FStatAcked := 0;
@@ -1218,22 +1376,172 @@ begin
   FStatGrabMs := 0;
 end;
 
-procedure TReachSession.SetFrameRate(A60: Boolean; const AWhy: string);
+function TReachSession.MaxLevel: Integer;
 begin
-  F60 := A60;
-  FBad60 := 0;
-  FGood30 := 0;
-  if A60 then
-  begin
-    FFrameGapMs := Gap60Ms;
-    F60Since := TThread.GetTickCount64;
-  end
+  // 60 at most, except in gaming mode on a screen faster than 60 Hz
+  if FGaming and (FTopFps > 60) then
+    Result := 2
   else
-    FFrameGapMs := Gap30Ms;
+    Result := 1;
+end;
+
+function TReachSession.TooSlowMs: Double;
+begin
+  // Capture + encode that is too slow for the current rate
+  case FLevel of
+    0: Result := MaxInt;
+    1: Result := EncodeTooSlowMs;
+  else
+    Result := 800 / FTopFps;  // 120 a second: 6.7 ms of the 8.3
+  end;
+end;
+
+function TReachSession.CleanMs: Double;
+begin
+  // Capture + encode fast enough to go one rate up
+  if FLevel = 0 then
+    Result := EncodeCleanMs
+  else
+    Result := 600 / FTopFps;  // to 120 a second: under 5 ms
+end;
+
+function TReachSession.LevelFps(ALevel: Integer): Integer;
+begin
+  case ALevel of
+    0: Result := 30;
+    1: Result := 60;
+  else
+    Result := FTopFps;
+  end;
+end;
+
+procedure TReachSession.SetLevel(ALevel: Integer; const AWhy: string);
+begin
+  if ALevel < 0 then
+    ALevel := 0;
+  if ALevel > MaxLevel then
+    ALevel := MaxLevel;
+  FBad := 0;
+  FGood := 0;
+  FLevelSince := TThread.GetTickCount64;
+  if ALevel = FLevel then
+    Exit;
+  FLevel := ALevel;
+  case ALevel of
+    0: FFrameGapMs := Gap30Ms;
+    1: FFrameGapMs := Gap60Ms;
+  else
+    FFrameGapMs := 1000 div Cardinal(FTopFps) - 1;  // 120 a second: 7 ms
+  end;
   // The video encoder is made again for the new rate, starting with a key
   // frame (the frames still in flight are of the old one and come first)
   FreeAndNil(FEncoder);
-  DiagLog(Format('frame rate now %d a second (%s)', [30 + 30 * Ord(A60), AWhy]));
+  DiagLog(Format('frame rate now %d a second (%s)', [LevelFps(ALevel), AWhy]));
+  if FGaming then
+    SendGamingState(0);  // the helper's bar shows the rate it may reach
+end;
+
+{ Gaming mode, helped PC }
+
+procedure TReachSession.SendGamingState(AExtra: Byte);
+var
+  Flags: Byte;
+begin
+  // [flags][top fps][screen Hz]: gfAvailable always (this PC has gaming mode)
+  Flags := gfAvailable or AExtra;
+  if FGaming then
+  begin
+    Flags := Flags or gfOn;
+    if FPointerHidden then
+      Flags := Flags or gfPointerHidden;
+  end;
+  FChannel.Post(mkGaming, TBytes.Create(Flags, Byte(Min(LevelFps(MaxLevel), 255)),
+    Byte(Min(FScreenHz, 255))));
+end;
+
+procedure TReachSession.SetGaming(AOn: Boolean);
+begin
+  // Gaming mode needs the direct link: through the server (free: about
+  // 2 Mbit/s; any server adds a hop and delay) it would only disappoint
+  if AOn and FClient.ViaRelay then
+  begin
+    DiagLog('gaming mode refused: the link goes through the server');
+    if FGaming then
+      SetGaming(False);
+    SendGamingState(gfRelay);
+    Exit;
+  end;
+  if AOn = FGaming then
+  begin
+    SendGamingState(0);  // the helper asked again: tell it how things are
+    Exit;
+  end;
+  FGaming := AOn;
+  FTxLock.Enter;
+  try
+    if AOn then
+      FFrameTx.MaxInFlight := GamingFramesInFlight
+    else
+      FFrameTx.MaxInFlight := MaxFramesInFlight;
+  finally
+    FTxLock.Leave;
+  end;
+  if AOn then
+  begin
+    // The top rate is what this screen shows (a game cannot run faster on it),
+    // at most 120. It starts at the rate it has now (60, or 30 on a weak link)
+    // and only goes up when that runs cleanly (CheckFrameRate)
+    FScreenHz := SharedRefreshRate;
+    FTopFps := EnsureRange(FScreenHz, 60, 120);
+    FPointerHidden := PointerHidden;
+    FRetryUpAt := 0;
+    if FPacer = nil then
+      FPacer := TGamePacer.Create(GamingTick);
+  end
+  else
+  begin
+    FreeAndNil(FPacer);
+    FPointerHidden := False;
+    if FLevel > MaxLevel then
+      SetLevel(MaxLevel, 'gaming mode off');
+  end;
+  // A new encoder with gaming mode's speed setting, starting with a key frame
+  FreeAndNil(FEncoder);
+  DiagLog(Format('gaming mode %s (screen %d Hz, top rate %d a second, now %d)',
+    [IfThen(AOn, 'on', 'off'), FScreenHz, LevelFps(MaxLevel), LevelFps(FLevel)]));
+  SendGamingState(0);
+end;
+
+procedure TReachSession.GamingTick(Sender: TObject);
+begin
+  // Every 2 ms: a new frame when one is due and the screen has one, and the
+  // chunks of the frames in flight
+  if not FAllowed then
+    Exit;
+  TryCapture(False);
+  SendPass;
+end;
+
+procedure TReachSession.GamingCheck;
+var
+  Hidden: Boolean;
+begin
+  if FModeTicks mod GamingCheckTicks <> 0 then
+    Exit;
+  // The link fell back to the server mid-session: gaming mode ends
+  if FClient.ViaRelay then
+  begin
+    SetGaming(True);  // refuses, switches off and tells the helper why
+    Exit;
+  end;
+  // A game took the mouse (hid the pointer): the helper's viewer locks its
+  // mouse and sends movements instead of positions; and back when it shows
+  Hidden := PointerHidden;
+  if Hidden <> FPointerHidden then
+  begin
+    FPointerHidden := Hidden;
+    SendGamingState(0);
+  end;
 end;
 
 procedure TReachSession.SendPass;
@@ -1311,16 +1619,20 @@ begin
       // About 0.12 bit per pixel at 30 frames a second: 7.5 Mbit/s at 1080p;
       // at 60 0.08 (each frame differs less from the one before): 10 Mbit/s.
       // Made again when CheckFrameRate changes the rate.
-      if F60 then
-        Kbps := Round(W * H * 60 * 0.08 / 1000)
+      // Gaming mode's top rate (up to 120): 0.05 (frames differ even less),
+      // so 120 costs about a quarter more than 60, not double.
+      case FLevel of
+        0: Kbps := Round(W * H * 30 * 0.12 / 1000);
+        1: Kbps := Round(W * H * 60 * 0.08 / 1000);
       else
-        Kbps := Round(W * H * 30 * 0.12 / 1000);
+        Kbps := Round(W * H * FTopFps * 0.05 / 1000);
+      end;
       if Kbps < 2000 then
         Kbps := 2000;
       if Kbps > 20000 then
         Kbps := 20000;
       try
-        FEncoder := TH264Encoder.Create(W, H, 30 + 30 * Ord(F60), Kbps);
+        FEncoder := TH264Encoder.Create(W, H, LevelFps(FLevel), Kbps, FGaming);
         FEncW := W;
         FEncH := H;
         Key := True;
@@ -1389,6 +1701,7 @@ begin
       FDecoder := TH264Decoder.Create(W, H);
       FDecW := W;
       FDecH := H;
+      DiagLog('H.264 decoder: ' + FDecoder.DecoderName);
     except
       on E: Exception do
       begin
@@ -1402,6 +1715,12 @@ begin
   try
     if FDecoder.Decode(Copy(ABlob, 5, Length(ABlob) - 5), Bits, Stride) then
       FViewer.VideoDone;
+    if FDecoder.TakeRestarted then
+    begin
+      // Graphics-card decoding failed; the software decoder needs a key frame
+      DiagLog('H.264 decoder: ' + FDecoder.DecoderName);
+      Send(MakePacket(PKT_WANT_FULL));
+    end;
   except
     on E: Exception do
     begin
@@ -1650,6 +1969,7 @@ begin
             '"Allow admin tasks")';
         if FViewer.Caption <> FViewerCaption + Caption then
           FViewer.Caption := FViewerCaption + Caption;
+        UpdateViewerGaming;  // gaming mode needs control
         // A Windows security prompt on the other PC: tell the helper, since the
         // screen is frozen until the person there answers it
         if (Length(AData) >= 4) and (AData[3] = 2) then
@@ -1685,6 +2005,9 @@ begin
   // Free version: the time left in a free session, once a second on the bar
   if (FViewerTicks mod 10 = 0) and (FClient.FreeSecondsLeft >= 0) then
     ViewerInfo(FInfoMode);
+  // The route can change (direct -> through the server): gaming mode follows
+  if FViewerTicks mod 10 = 0 then
+    UpdateViewerGaming;
   if FFrameRx.PendingNack(Nack, NackQuietMs) then
     Send(Nack);
   for Nack in FFrameRx2.PendingNacks(NackQuietMs) do
@@ -1730,6 +2053,8 @@ begin
   if FFrameRx2 <> nil then
     for Nack in FFrameRx2.PendingNacks(NackQuietMs) do
       Send(Nack);
+  // Gaming mode: the last mouse counts of a movement that stopped
+  FlushRel;
 end;
 
 procedure TReachSession.ViewerInput(AKind: Byte; AX, AY: SmallInt; AData: Integer);
@@ -1737,8 +2062,82 @@ begin
   // Only send input when the other person allowed control
   if FViewerMode <> modeControl then
     Exit;
+  // Gaming mode: a gaming mouse reports up to 1000 (or 8000) times a second.
+  // Counts are gathered and sent every RelGatherMs: as smooth for the game,
+  // far fewer packets, and nothing lost (each send is resent until confirmed)
+  if AKind = ikMouseRel then
+  begin
+    Inc(FRelX, AX);
+    Inc(FRelY, AY);
+    if timeGetTime - FRelSent >= RelGatherMs then
+      FlushRel;
+    Exit;
+  end;
+  FlushRel;  // movement first, then the click or key: the order stays right
   FInputTx.Add(AKind, AX, AY, AData);
   Send(FInputTx.Packet);
+end;
+
+procedure TReachSession.FlushRel;
+var
+  DX, DY: Integer;
+begin
+  if (FRelX = 0) and (FRelY = 0) then
+    Exit;
+  while (FRelX <> 0) or (FRelY <> 0) do
+  begin
+    DX := EnsureRange(FRelX, -32000, 32000);
+    DY := EnsureRange(FRelY, -32000, 32000);
+    FInputTx.Add(ikMouseRel, DX, DY, 0);
+    Dec(FRelX, DX);
+    Dec(FRelY, DY);
+  end;
+  FRelSent := timeGetTime;
+  Send(FInputTx.Packet);
+end;
+
+procedure TReachSession.ViewerGaming(Sender: TObject; AValue: Boolean);
+begin
+  // The helper pressed the Gaming button
+  if AValue and FClient.ViaRelay then
+  begin
+    UpdateViewerGaming;  // the button explains it
+    Exit;
+  end;
+  if AValue and (FViewerMode <> modeControl) then
+    Exit;
+  DiagLog('gaming mode asked: ' + BoolToStr(AValue, True));
+  FChannel.Post(mkGaming, TBytes.Create(Ord(AValue)));
+end;
+
+procedure TReachSession.ViewerGamingMsg(const AData: TBytes);
+begin
+  // [flags][top fps][screen Hz] from the helped PC
+  if Length(AData) < 1 then
+    Exit;
+  if (FHostGaming < 0) or ((FHostGaming and gfOn) <> (AData[0] and gfOn)) or
+     ((AData[0] and gfRelay) <> 0) then
+    DiagLog(Format('gaming mode from the other PC: flags %d, top %d, screen %d Hz',
+      [AData[0], IfThen(Length(AData) >= 2, AData[Min(1, High(AData))], 0),
+       IfThen(Length(AData) >= 3, AData[Min(2, High(AData))], 0)]));
+  FHostGaming := AData[0];
+  if Length(AData) >= 2 then
+    FHostGamingTop := AData[1];
+  UpdateViewerGaming;
+end;
+
+procedure TReachSession.UpdateViewerGaming;
+var
+  Flags: Integer;
+begin
+  if FViewer = nil then
+    Exit;
+  Flags := Max(FHostGaming, 0);
+  FViewer.SetGamingState(FHostGaming >= 0,
+    (Flags and gfOn) <> 0,
+    (Flags and gfPointerHidden) <> 0,
+    FClient.ViaRelay or (((Flags and gfRelay) <> 0) and ((Flags and gfOn) = 0)),
+    FViewerMode = modeControl, FHostGamingTop);
 end;
 
 procedure TReachSession.ViewerClosed(Sender: TObject);

@@ -8,7 +8,9 @@ unit ReachMF;
   when there is one (Intel Quick Sync, NVIDIA NVENC, AMD AMF) and otherwise the
   Microsoft software encoder; when the hardware encoder fails later on, it
   switches to the software one by itself. TH264Decoder turns that stream back
-  into BGRA pictures with the Microsoft H.264 decoder. Both work frame in,
+  into BGRA pictures with the Microsoft H.264 decoder; it decodes on the
+  graphics card (DXVA through a D3D11 device) when the PC has one that can,
+  and in software otherwise or when that fails. Both work frame in,
   frame out: no B-frames, no lookahead, and Encode returns the data of the
   picture it was just given.
 
@@ -35,7 +37,10 @@ type
   public
     /// Raises EReachMF when no H.264 encoder can be set up. AWidth/AHeight are the
     /// real picture size (any size; pad internally to what the encoder needs).
-    constructor Create(AWidth, AHeight, AFps, ABitrateKbps: Integer);
+    /// AFavourSpeed (gaming mode): the fastest encoder setting, hardware too, so
+    /// each frame is out as soon as possible (a little less sharp).
+    constructor Create(AWidth, AHeight, AFps, ABitrateKbps: Integer;
+      AFavourSpeed: Boolean = False);
     destructor Destroy; override;
     /// ABgra points at the top row of a BGRA (32-bit, alpha ignored) picture of the
     /// size given to Create; AStride is the byte distance from one row to the next
@@ -64,6 +69,13 @@ type
     /// and returns True. Must work frame-in/frame-out with low latency
     /// (CODECAPI_AVLowLatencyMode on the decoder).
     function Decode(const AData: TBytes; ADest: PByte; ADestStride: Integer): Boolean;
+    /// True while the graphics card decodes (DXVA).
+    function IsHardware: Boolean;
+    /// e.g. 'Microsoft H.264 decoder (graphics card, DXVA)'
+    function DecoderName: string;
+    /// True once after graphics-card decoding failed and the decoder went on in
+    /// software: the caller asks the other side for a key frame.
+    function TakeRestarted: Boolean;
   end;
 
   /// Writes BGRA pictures to an MP4 file (H.264) with the Media Foundation sink
@@ -94,10 +106,16 @@ type
 /// True when Media Foundation can be started on this PC (cheap; cache the result).
 function MFAvailable: Boolean;
 
+var
+  /// False: TH264Decoder always decodes in software (for tests and as a way
+  /// out should a graphics driver misbehave).
+  GH264HardwareDecode: Boolean = True;
+
 implementation
 
 uses
-  Winapi.Windows, Winapi.ActiveX, System.Threading;
+  Winapi.Windows, Winapi.ActiveX, System.Threading, Winapi.D3DCommon,
+  Winapi.D3D11, Winapi.DXGI;
 
 // The MFT structures below must have the C layout (pointers 8-aligned on Win64)
 {$ALIGN 8}
@@ -119,6 +137,10 @@ const
   MFT_MESSAGE_NOTIFY_END_OF_STREAM = $10000002;
   MFT_MESSAGE_NOTIFY_START_OF_STREAM = $10000003;
   MFT_OUTPUT_STREAM_PROVIDES_SAMPLES = $00000100;
+  MFT_MESSAGE_SET_D3D_MANAGER = $00000002;
+
+  // d3d11.h, not in Winapi.D3D11
+  D3D11_CREATE_DEVICE_VIDEO_SUPPORT = $00000800;
 
   // mfobjects.h
   MF_EVENT_FLAG_NO_WAIT = $00000001;
@@ -182,6 +204,7 @@ const
   MF_LOW_LATENCY: TGUID = '{9C27891A-ED7A-40E1-88E8-B22727A024EE}';
   MFT_FRIENDLY_NAME_Attribute: TGUID = '{314FFBAE-5B41-4C95-9C19-4E7D586FACE3}';
   MFT_TRANSFORM_CLSID_Attribute: TGUID = '{6821C42B-65A4-4E82-99BC-9A88205ECD0C}';
+  MF_SA_D3D11_AWARE: TGUID = '{206B4FC8-FCF9-4C51-AFE3-9764369E33A0}';
 
   // ICodecAPI properties (codecapi.h)
   CODECAPI_AVLowLatencyMode: TGUID = '{9C27891A-ED7A-40E1-88E8-B22727A024EE}';
@@ -368,6 +391,42 @@ type
   end;
 
   // strmif.h. VARIANT parameters use TVarData, which has the same layout.
+  // mfobjects.h: the D3D11 device a decoder may use (DXVA)
+  IMFDXGIDeviceManager = interface(IUnknown)
+    ['{EB533D5D-2DB6-40F8-97A9-494692014F07}']
+    function CloseDeviceHandle(hDevice: THandle): HResult; stdcall;
+    function GetVideoService(hDevice: THandle; const riid: TGUID; out ppService): HResult; stdcall;
+    function LockDevice(hDevice: THandle; const riid: TGUID; out ppUnkDevice;
+      fBlock: BOOL): HResult; stdcall;
+    function OpenDeviceHandle(out phDevice: THandle): HResult; stdcall;
+    function ResetDevice(const pUnkDevice: IUnknown; resetToken: UINT): HResult; stdcall;
+    function TestDevice(hDevice: THandle): HResult; stdcall;
+    function UnlockDevice(hDevice: THandle; fSaveState: BOOL): HResult; stdcall;
+  end;
+
+  // mfobjects.h, only the first two methods (the rest are never called)
+  IMF2DBuffer = interface(IUnknown)
+    ['{7DC9D5F9-9ED9-44EC-9BBF-0600BB589FBB}']
+    function Lock2D(out pbScanline0: PByte; out plPitch: Longint): HResult; stdcall;
+    function Unlock2D: HResult; stdcall;
+  end;
+
+  // mfobjects.h: a buffer that holds a D3D11 texture
+  IMFDXGIBuffer = interface(IUnknown)
+    ['{E7174CFA-1C9E-48B1-8866-626226BFC258}']
+    function GetResource(const riid: TGUID; out ppvObject): HResult; stdcall;
+    function GetSubresourceIndex(out puSubresource: UINT): HResult; stdcall;
+  end;
+
+  // d3d10.h / d3d11_4.h: lets Media Foundation use the device from its threads
+  ID3D10MultithreadLite = interface(IUnknown)
+    ['{9B7E4E00-342C-4106-A19F-4F2704F689F0}']
+    procedure Enter; stdcall;
+    procedure Leave; stdcall;
+    function SetMultithreadProtected(bMTProtect: BOOL): BOOL; stdcall;
+    function GetMultithreadProtected: BOOL; stdcall;
+  end;
+
   ICodecAPI = interface(IUnknown)
     ['{901DB4C7-31CE-41A2-85DC-8FA0BF41B8DA}']
     function IsSupported(const Api: TGUID): HResult; stdcall;
@@ -407,6 +466,8 @@ type
   TMFTEnumExFunc = function(guidCategory: TGUID; Flags: UInt32;
     pInputType, pOutputType: PMFTRegisterTypeInfo; out pppMFTActivate: Pointer;
     out pnumMFTActivate: UInt32): HResult; stdcall;
+  TMFCreateDXGIDeviceManagerFunc = function(out resetToken: UINT;
+    out ppDeviceManager: IMFDXGIDeviceManager): HResult; stdcall;
 
   PMFPointerList = ^TMFPointerList;
   TMFPointerList = array[0..65535] of Pointer;
@@ -432,6 +493,7 @@ var
   GMFCreateMemoryBuffer: TMFCreateMemoryBufferFunc;
   GMFCreateAlignedMemoryBuffer: TMFCreateAlignedMemoryBufferFunc;  // may be nil
   GMFTEnumEx: TMFTEnumExFunc;
+  GMFCreateDXGIDeviceManager: TMFCreateDXGIDeviceManagerFunc;  // Windows 8+, may be nil
 
   // Lookup tables for NV12 -> BGRA (BT.601, limited range)
   GLum: array[0..255] of Integer;
@@ -483,6 +545,7 @@ begin
         @GMFCreateMemoryBuffer := GetProcAddress(Lib, 'MFCreateMemoryBuffer');
         @GMFCreateAlignedMemoryBuffer := GetProcAddress(Lib, 'MFCreateAlignedMemoryBuffer');
         @GMFTEnumEx := GetProcAddress(Lib, 'MFTEnumEx');
+        @GMFCreateDXGIDeviceManager := GetProcAddress(Lib, 'MFCreateDXGIDeviceManager');
         if Assigned(GMFStartup) and Assigned(GMFShutdown) and
            Assigned(GMFCreateMediaType) and Assigned(GMFCreateSample) and
            Assigned(GMFCreateMemoryBuffer) and Assigned(GMFTEnumEx) then
@@ -996,6 +1059,7 @@ type
     FW, FH: Integer;          // real picture size
     FPadW, FPadH: Integer;    // coded size (multiples of 16)
     FFps, FKbps: Integer;
+    FSpeed: Boolean;          // gaming mode: fastest setting, also on hardware
     FComInit: Boolean;        // CoInitializeEx must be undone
     FMFUser: Boolean;         // counted in GUsers
     FTimer: THandle;          // high-resolution timer for short waits, or 0
@@ -1045,14 +1109,17 @@ type
     function AddParameterSets(const AData: TBytes): TBytes;
     procedure ShortWait;
   public
-    constructor Create(AWidth, AHeight, AFps, ABitrateKbps: Integer);
+    constructor Create(AWidth, AHeight, AFps, ABitrateKbps: Integer;
+      AFavourSpeed: Boolean);
     destructor Destroy; override;
     function Encode(ABgra: PByte; AStride: Integer; AForceKey: Boolean): TBytes;
   end;
 
-constructor TEncoderCore.Create(AWidth, AHeight, AFps, ABitrateKbps: Integer);
+constructor TEncoderCore.Create(AWidth, AHeight, AFps, ABitrateKbps: Integer;
+  AFavourSpeed: Boolean);
 begin
   inherited Create;
+  FSpeed := AFavourSpeed;
   if (AWidth < 1) or (AHeight < 1) then
     raise EReachMF.CreateFmt('Bad picture size %d x %d', [AWidth, AHeight]);
   FW := AWidth;
@@ -1258,7 +1325,11 @@ begin
   CodecSetBool(FCodec, CODECAPI_AVLowLatencyMode, True);
   // Software (the processor does the work): favour speed, so a frame is ready
   // within the frame time and the picture stays fluid (0 fastest, 100 best)
-  if not FHardware then
+  // Gaming mode: fastest on hardware too (the graphics card's encoder then
+  // skips its slower search modes, so a frame leaves sooner)
+  if FSpeed then
+    CodecSetUInt(FCodec, CODECAPI_AVEncCommonQualityVsSpeed, 0)
+  else if not FHardware then
     CodecSetUInt(FCodec, CODECAPI_AVEncCommonQualityVsSpeed, 33);
   // Low-delay VBR where the encoder has it (some hardware encoders), else
   // constant bitrate (the Microsoft encoder). Both keep every frame small,
@@ -1771,7 +1842,17 @@ type
     FFrameW, FFrameH: Integer;   // decoded (coded) picture size
     FStride: Integer;            // bytes per row of the decoded NV12 picture
     FFrame: Int64;
-    procedure Open;
+    FDevice: ID3D11Device;            // graphics-card decoding (DXVA), else nil
+    FManager: IMFDXGIDeviceManager;
+    FHardware: Boolean;               // the decoder works on the graphics card
+    FHwFailures: Integer;             // pictures in a row that could not be read
+    FHwNote: string;                  // why the graphics card is not used
+    FRestarted: Boolean;              // went over to software; want a key frame
+    procedure Open(AHardware: Boolean);
+    function AttachGraphicsCard: Boolean;
+    function CopyHardwarePicture(const ASample: IMFSample; ADest: PByte;
+      ADestStride: Integer): Boolean;
+    procedure FallBackToSoftware;
     procedure SelectOutputType;
     procedure RefreshOutputInfo;
     procedure Close;
@@ -1799,7 +1880,23 @@ begin
     raise EReachMF.Create('Media Foundation is not available on this PC');
   Inc(GUsers);
   FMFUser := True;
-  Open;
+  if GH264HardwareDecode then
+    try
+      Open(True);
+    except
+      on E: Exception do
+      begin
+        // The graphics card would not take this stream: decode in software
+        FHwNote := E.Message;
+        Close;
+        Open(False);
+      end;
+    end
+  else
+  begin
+    FHwNote := 'switched off';
+    Open(False);
+  end;
 end;
 
 destructor TDecoderCore.Destroy;
@@ -1812,7 +1909,62 @@ begin
   inherited;
 end;
 
-procedure TDecoderCore.Open;
+/// Gives the decoder a D3D11 device so it decodes on the graphics card
+/// (DXVA). False, with FHwNote saying why, when that is not possible; the
+/// decoder then simply works in software.
+function TDecoderCore.AttachGraphicsCard: Boolean;
+var
+  Attr: IMFAttributes;
+  Aware: UInt32;
+  Dev: ID3D11Device;
+  Ctx: ID3D11DeviceContext;
+  Level: D3D_FEATURE_LEVEL;
+  Mt: ID3D10MultithreadLite;
+  Mgr: IMFDXGIDeviceManager;
+  Token: UINT;
+  Hr: HResult;
+begin
+  Result := False;
+  if not Assigned(GMFCreateDXGIDeviceManager) then
+  begin
+    FHwNote := 'no DXGI device manager (Windows 7)';
+    Exit;
+  end;
+  Aware := 0;
+  if Failed(FTransform.GetAttributes(Attr)) or (Attr = nil) or
+     Failed(Attr.GetUINT32(MF_SA_D3D11_AWARE, Aware)) or (Aware = 0) then
+  begin
+    FHwNote := 'the decoder cannot use D3D11';
+    Exit;
+  end;
+  Hr := D3D11CreateDevice(nil, D3D_DRIVER_TYPE_HARDWARE, 0,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nil, 0, D3D11_SDK_VERSION, Dev, Level, Ctx);
+  if Failed(Hr) or (Dev = nil) then
+  begin
+    FHwNote := Format('no graphics card with video decoding (0x%.8x)', [Cardinal(Hr)]);
+    Exit;
+  end;
+  // Media Foundation uses the device from its own threads too
+  if Supports(Dev, ID3D10MultithreadLite, Mt) then
+    Mt.SetMultithreadProtected(True);
+  Hr := GMFCreateDXGIDeviceManager(Token, Mgr);
+  if Succeeded(Hr) and (Mgr <> nil) then
+    Hr := Mgr.ResetDevice(Dev, Token);
+  if Succeeded(Hr) then
+    Hr := FTransform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
+      NativeUInt(Pointer(Mgr)));
+  if Failed(Hr) then
+  begin
+    FHwNote := Format('the decoder refused the graphics card (0x%.8x)', [Cardinal(Hr)]);
+    Exit;
+  end;
+  FDevice := Dev;
+  FManager := Mgr;
+  FHardware := True;
+  Result := True;
+end;
+
+procedure TDecoderCore.Open(AHardware: Boolean);
 var
   T: IMFTransform;
   Acts: TArray<IMFActivate>;
@@ -1846,6 +1998,11 @@ begin
   if T = nil then
     raise EReachMF.Create('No H.264 decoder on this PC');
   FTransform := T;
+  FHardware := False;
+  FHwFailures := 0;
+  // The D3D11 device must be set before the media types
+  if AHardware then
+    AttachGraphicsCard;
 
   // Low latency: a picture comes out for every frame that goes in, instead of
   // the decoder holding frames back for reordering
@@ -1939,12 +2096,72 @@ begin
   if FTransform <> nil then
   begin
     FTransform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+    if FManager <> nil then
+      FTransform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
     FTransform := nil;
   end;
   if FActivate <> nil then
   begin
     FActivate.ShutdownObject;
     FActivate := nil;
+  end;
+  FManager := nil;
+  FDevice := nil;
+  FHardware := False;
+end;
+
+/// Graphics-card decoding stopped working (driver reset, too many failed
+/// reads): go on in software. The next key frame brings the picture back.
+procedure TDecoderCore.FallBackToSoftware;
+begin
+  FHwNote := 'graphics card decoding failed, now in software';
+  Close;
+  Open(False);
+  FRestarted := True;
+end;
+
+/// Reads a picture the graphics card decoded: the sample holds a D3D11
+/// texture, which IMF2DBuffer.Lock2D copies into memory. In a mapped NV12
+/// texture the UV rows start right after all the texture's Y rows.
+function TDecoderCore.CopyHardwarePicture(const ASample: IMFSample; ADest: PByte;
+  ADestStride: Integer): Boolean;
+var
+  Buf: IMFMediaBuffer;
+  B2: IMF2DBuffer;
+  Dx: IMFDXGIBuffer;
+  Tex: ID3D11Texture2D;
+  Desc: D3D11_TEXTURE2D_DESC;
+  P: PByte;
+  Pitch: Longint;
+  Rows, W, H: Integer;
+begin
+  Result := False;
+  if Failed(ASample.GetBufferByIndex(0, Buf)) or (Buf = nil) or
+     not Supports(Buf, IMF2DBuffer, B2) then
+    Exit;
+  Rows := FFrameH;
+  if Supports(Buf, IMFDXGIBuffer, Dx) and
+     Succeeded(Dx.GetResource(ID3D11Texture2D, Tex)) and (Tex <> nil) then
+  begin
+    Tex.GetDesc(Desc);
+    if Integer(Desc.Height) >= FFrameH then
+      Rows := Desc.Height;
+  end;
+  W := FW;
+  if W > FFrameW then
+    W := FFrameW;
+  H := FH;
+  if H > FFrameH then
+    H := FFrameH;
+  if Failed(B2.Lock2D(P, Pitch)) then
+    Exit;
+  try
+    if (P = nil) or (Pitch < W) then
+      Exit;
+    NV12ToBgra(P, P + NativeInt(Pitch) * Rows, Pitch, W, H, ADest, ADestStride);
+    Result := True;
+  finally
+    B2.Unlock2D;
   end;
 end;
 
@@ -1997,6 +2214,11 @@ var
   MaxLen, CurLen: DWORD;
   W, H, Stride: Integer;
 begin
+  if FHardware then
+  begin
+    Result := CopyHardwarePicture(ASample, ADest, ADestStride);
+    Exit;
+  end;
   Result := False;
   if Failed(ASample.ConvertToContiguousBuffer(Buf)) or (Buf = nil) then
     Exit;
@@ -2040,7 +2262,14 @@ begin
   Status := 0;
   Result := FTransform.ProcessOutput(0, 1, @Buf, Status);
   if Succeeded(Result) and (Buf.pSample <> nil) then
+  begin
     AGot := CopyPicture(Buf.pSample, ADest, ADestStride);
+    if FHardware then
+      if AGot then
+        FHwFailures := 0
+      else
+        Inc(FHwFailures);
+  end;
 end;
 
 /// Takes out every picture the decoder has ready; the last one ends up in
@@ -2074,6 +2303,8 @@ begin
 end;
 
 function TDecoderCore.Decode(const AData: TBytes; ADest: PByte; ADestStride: Integer): Boolean;
+const
+  MaxHwFailures = 3;
 var
   Sample: IMFSample;
   Hr: HResult;
@@ -2081,29 +2312,47 @@ begin
   Result := False;
   if (Length(AData) = 0) or (ADest = nil) then
     Exit;
-  Sample := MakeInputSample(AData);
-  Hr := FTransform.ProcessInput(FInId, Sample, 0);
-  if Hr = MF_E_NOTACCEPTING then
-  begin
-    // Pictures from before are still waiting: take them out first
-    Result := Drain(ADest, ADestStride);
+  try
+    Sample := MakeInputSample(AData);
     Hr := FTransform.ProcessInput(FInId, Sample, 0);
+    if Hr = MF_E_NOTACCEPTING then
+    begin
+      // Pictures from before are still waiting: take them out first
+      Result := Drain(ADest, ADestStride);
+      Hr := FTransform.ProcessInput(FInId, Sample, 0);
+    end;
+    if Failed(Hr) then
+    begin
+      // On the graphics card a failure here usually means the device is
+      // gone (driver update, reset): go on in software
+      if FHardware and (Hr <> E_INVALIDARG) then
+        FallBackToSoftware
+      else
+        Flush;
+      Exit;
+    end;
+    if Drain(ADest, ADestStride) then
+      Result := True;
+    if FHardware and (FHwFailures >= MaxHwFailures) then
+    begin
+      FallBackToSoftware;
+      Result := False;
+    end;
+  except
+    if not FHardware then
+      raise;
+    FallBackToSoftware;
+    Result := False;
   end;
-  if Failed(Hr) then
-  begin
-    Flush;
-    Exit;
-  end;
-  if Drain(ADest, ADestStride) then
-    Result := True;
 end;
 
 { TH264Encoder }
 
-constructor TH264Encoder.Create(AWidth, AHeight, AFps, ABitrateKbps: Integer);
+constructor TH264Encoder.Create(AWidth, AHeight, AFps, ABitrateKbps: Integer;
+  AFavourSpeed: Boolean);
 begin
   inherited Create;
-  FCore := TEncoderCore.Create(AWidth, AHeight, AFps, ABitrateKbps);
+  FCore := TEncoderCore.Create(AWidth, AHeight, AFps, ABitrateKbps, AFavourSpeed);
 end;
 
 destructor TH264Encoder.Destroy;
@@ -2136,6 +2385,29 @@ constructor TH264Decoder.Create(AWidth, AHeight: Integer);
 begin
   inherited Create;
   FCore := TDecoderCore.Create(AWidth, AHeight);
+end;
+
+function TH264Decoder.IsHardware: Boolean;
+begin
+  Result := TDecoderCore(FCore).FHardware;
+end;
+
+function TH264Decoder.DecoderName: string;
+begin
+  if TDecoderCore(FCore).FHardware then
+    Result := 'Microsoft H.264 decoder (graphics card, DXVA)'
+  else
+  begin
+    Result := 'Microsoft H.264 decoder (software)';
+    if TDecoderCore(FCore).FHwNote <> '' then
+      Result := Result + ' - ' + TDecoderCore(FCore).FHwNote;
+  end;
+end;
+
+function TH264Decoder.TakeRestarted: Boolean;
+begin
+  Result := TDecoderCore(FCore).FRestarted;
+  TDecoderCore(FCore).FRestarted := False;
 end;
 
 destructor TH264Decoder.Destroy;

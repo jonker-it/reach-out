@@ -10,7 +10,7 @@ uses
   Winapi.Windows, Winapi.Messages, Winapi.ShellAPI, System.SysUtils,
   System.Classes, System.Types, System.Math, System.UITypes, Vcl.Graphics,
   Vcl.Controls, Vcl.Forms, Vcl.StdCtrls, Vcl.ExtCtrls, Vcl.Dialogs, Vcl.ComCtrls,
-  Vcl.Menus, ReachFrames, ReachButtons;
+  Vcl.Menus, ReachFrames, ReachButtons, ReachD2D;
 
 const
   // How the other PC's screen is drawn (View button; Reach.ini [Viewer] Scale)
@@ -93,6 +93,7 @@ type
     FRecFile: string;
     FScreen: TBitmap;
     FBack: TBitmap;      // the whole window is drawn here first, then copied once
+    FSurface: TD2DSurface;  // scaled picture on the graphics card (ReachD2D), nil = not yet
     FDest: TRect;
     FLastMoveX, FLastMoveY: Integer;  // last remote position sent, -1 = none
     FNotice: string;     // a banner over the picture (e.g. a UAC prompt is open)
@@ -117,6 +118,21 @@ type
     FFsBarBtn: TBarButton;
     FFsTimer: TTimer;
     FFsSeen: UInt64;         // last time the mouse was at the top or on the bar
+    // Gaming mode (Gaming button): raw mouse and keyboard, pointer lock
+    FGameBtn: TBarButton;
+    FOnGaming: TViewerBoolEvent;
+    FGameAvail: Boolean;     // the other PC has gaming mode (it said so)
+    FGameOn: Boolean;        // gaming mode is on there now
+    FGameRelay: Boolean;     // not possible: the link goes through the server
+    FGameControl: Boolean;   // the helper has control (gaming needs it)
+    FGameTop: Integer;       // highest frame rate the other PC may reach
+    FPointerHidden: Boolean; // a game on the other PC hid the mouse pointer
+    FLockForce: Integer;     // Ctrl+Alt+G: -1 automatic, 0 kept free, 1 kept locked
+    FLocked: Boolean;        // our mouse is held in the picture, moves go as counts
+    FRawOn: Boolean;         // raw mouse + keyboard registered for this window
+    FGameTimer: TTimer;
+    FGameTip: TPanel;        // "The game has the mouse ..." for a few seconds
+    FGameTipUntil: UInt64;
     procedure ViewClick(Sender: TObject);
     procedure ViewItemClick(Sender: TObject);
     procedure SetViewMode(AMode: Integer);
@@ -183,6 +199,14 @@ type
     procedure CreateParams(var Params: TCreateParams); override;
     /// In a tab: Alt and F10 must not open the main window's menu
     procedure WndProc(var Message: TMessage); override;
+    procedure GameClick(Sender: TObject);
+    procedure GameTick(Sender: TObject);
+    procedure UpdateGaming;
+    procedure UpdateLock;
+    procedure SetRaw(AOn: Boolean);
+    procedure HandleRawInput(AInput: LPARAM);
+    procedure ShowGameTip(const AText: string);
+    function PictureHasKeys: Boolean;
   public
     constructor CreateViewer(const ACaption: string);
     /// Gives the keyboard to the picture (the tab was chosen, or clicked).
@@ -245,12 +269,83 @@ type
     /// (an older Reach Out: it shows, as before).
     procedure SetAdminReady(AState: Integer);
     property FullScreen: Boolean read FFull;
+    /// Gaming mode as the other PC reports it (mkGaming), plus what this side
+    /// knows: ARelay = the link goes through the server, AControl = the helper
+    /// has control.
+    procedure SetGamingState(AAvailable, AOn, APointerHidden, ARelay,
+      AControl: Boolean; ATopFps: Integer);
+    /// Gaming button: AValue True = please turn gaming mode on.
+    property OnGaming: TViewerBoolEvent read FOnGaming write FOnGaming;
   end;
 
 implementation
 
 uses
   System.IniFiles, ReachCapture, ReachMF, ReachTheme, ReachUi, ReachDialog;
+
+{ Raw input (gaming mode). Not in Delphi's Winapi.Windows, so declared here. }
+const
+  WM_INPUT_RAW = $00FF;
+  RID_INPUT = $10000003;
+  RIM_TYPEMOUSE = 0;
+  RIM_TYPEKEYBOARD = 1;
+  RIDEV_REMOVE = $00000001;
+  MOUSE_MOVE_ABSOLUTE = $01;
+  RI_KEY_BREAK = $01;
+  RI_KEY_E0 = $02;
+  RI_KEY_E1 = $04;
+  // usButtonFlags
+  RI_LEFT_DOWN = $0001;   RI_LEFT_UP = $0002;
+  RI_RIGHT_DOWN = $0004;  RI_RIGHT_UP = $0008;
+  RI_MIDDLE_DOWN = $0010; RI_MIDDLE_UP = $0020;
+  RI_X1_DOWN = $0040;     RI_X1_UP = $0080;
+  RI_X2_DOWN = $0100;     RI_X2_UP = $0200;
+  RI_WHEEL = $0400;
+  RI_HWHEEL = $0800;
+
+type
+  TRawInputDeviceRec = record
+    usUsagePage: Word;
+    usUsage: Word;
+    dwFlags: DWORD;
+    hwndTarget: HWND;
+  end;
+  TRawInputHeaderRec = record
+    dwType: DWORD;
+    dwSize: DWORD;
+    hDevice: THandle;
+    wParam: WPARAM;
+  end;
+  TRawMouseRec = record
+    usFlags: Word;
+    usPad: Word;            // the C union that follows is 4-byte aligned
+    usButtonFlags: Word;
+    usButtonData: Word;
+    ulRawButtons: Cardinal;
+    lLastX: Integer;
+    lLastY: Integer;
+    ulExtraInformation: Cardinal;
+  end;
+  TRawKeyboardRec = record
+    MakeCode: Word;
+    Flags: Word;
+    Reserved: Word;
+    VKey: Word;
+    Msg: UINT;
+    ExtraInformation: Cardinal;
+  end;
+  TRawInputRec = record
+    Header: TRawInputHeaderRec;
+    case Integer of
+      0: (Mouse: TRawMouseRec);
+      1: (Keyboard: TRawKeyboardRec);
+  end;
+
+function RegisterRawInputDevicesReach(pRawInputDevices: Pointer; uiNumDevices: UINT;
+  cbSize: UINT): BOOL; stdcall; external user32 name 'RegisterRawInputDevices';
+function GetRawInputDataReach(hRawInput: THandle; uiCommand: UINT; pData: Pointer;
+  var pcbSize: UINT; cbSizeHeader: UINT): UINT; stdcall;
+  external user32 name 'GetRawInputData';
 
 const
   RecordFps = 15;
@@ -353,6 +448,18 @@ begin
   FFullBtn := AddButton(icoFullScreen, 'Full screen', 'Use the whole screen for the ' +
     'other PC (F11); F11 again, or the bar at the top, goes back', FullClick);
   FFullBtn.FitText := 'Full screen';
+  // Gaming mode: more frames a second when the screen and the link allow it,
+  // and mouse and keyboard as a game wants them (free, direct link only)
+  FGameBtn := AddButton(#$E7FC, 'Gaming', 'Gaming mode: as little delay as ' +
+    'possible, up to 120 frames a second when the other screen and the link ' +
+    'allow it, and the mouse held in the picture while a game uses it ' +
+    '(Ctrl+Alt+G frees it). Needs the direct link.', GameClick);
+  FGameBtn.FitText := 'Gaming on';
+  FLockForce := -1;
+  FGameTimer := TTimer.Create(Self);
+  FGameTimer.Enabled := False;
+  FGameTimer.Interval := 50;
+  FGameTimer.OnTimer := GameTick;
   AddGap;
   FMuteBtn := AddButton(icoSound, 'Mute', 'Hear the other PC''s sound, or mute it',
     MuteClick);
@@ -817,6 +924,10 @@ end;
 
 destructor TViewerForm.Destroy;
 begin
+  if FLocked then
+    ClipCursor(nil);  // never leave the helper's mouse held
+  if FRawOn then
+    SetRaw(False);
   StopRecording(False);  // a recording in progress is closed properly
   FRecFrame.Free;
   FScreen.Free;
@@ -883,6 +994,24 @@ end;
 
 procedure TViewerForm.WndProc(var Message: TMessage);
 begin
+  // Gaming mode: raw mouse and keyboard (DefWindowProc still has to see it)
+  if Message.Msg = WM_INPUT_RAW then
+  begin
+    try
+      HandleRawInput(Message.LParam);
+    except
+    end;
+    inherited;
+    Exit;
+  end;
+  // Mouse held in the picture: no pointer of our own over it
+  if FLocked and (Message.Msg = WM_SETCURSOR) and
+     (LoWord(Message.LParam) = HTCLIENT) then
+  begin
+    Winapi.Windows.SetCursor(0);
+    Message.Result := 1;
+    Exit;
+  end;
   // In a tab: Alt+letter, a lone Alt and F10 would open the main window's
   // menu. The key itself already went to the other PC (HandleKeyDown).
   if (Parent <> nil) and ((Message.Msg = WM_SYSCHAR) or
@@ -909,6 +1038,13 @@ begin
   // ignores the request.
   SetWindowDisplayAffinityReach(Handle, WDA_EXCLUDEFROMCAPTURE);
   DragAcceptFiles(Handle, True);  // drop files on the picture to send them
+  // Full screen moves this form out of its tab, which makes a new window:
+  // raw input must follow it
+  if FRawOn then
+  begin
+    FRawOn := False;
+    SetRaw(True);
+  end;
 end;
 
 function TViewerForm.BarHeight: Integer;
@@ -1492,7 +1628,10 @@ begin
     end;
     Exit;
   end;
-  S := 'Sending ' + AName;
+  if AName.StartsWith('Receiving ') then
+    S := AName  // files coming from the other PC
+  else
+    S := 'Sending ' + AName;
   if ALeft > 0 then
     S := S + Format(' (+%d more)', [ALeft]);
   FXferLabel.Caption := S;
@@ -1599,7 +1738,7 @@ begin
       Len := DragQueryFile(Msg.Drop, I, nil, 0);
       SetLength(FileName, Len);
       DragQueryFile(Msg.Drop, I, PChar(FileName), Len + 1);
-      if FileExists(FileName) then
+      if FileExists(FileName) or DirectoryExists(FileName) then  // folders too
         Files := Files + [FileName];
     end;
   finally
@@ -1742,7 +1881,9 @@ var
   DC: HDC;
   Bar, AreaH: Integer;
   WaitRect: TRect;
+  OnSurface: Boolean;
 begin
+  OnSurface := False;
   // Build the picture area off screen and show it with one copy, so the helper
   // never sees a half-drawn or blacked-out window. FBack covers the window
   // below the tool bar.
@@ -1778,9 +1919,40 @@ begin
     DC := FBack.Canvas.Handle;
     if (FDest.Width = FScreen.Width) and (FDest.Height = FScreen.Height) then
       // 1:1 (or a window exactly the right size): a plain copy, pin sharp
+    begin
       BitBlt(DC, FDest.Left, FDest.Top - Bar, FDest.Width, FDest.Height,
-        FScreen.Canvas.Handle, 0, 0, SRCCOPY)
+        FScreen.Canvas.Handle, 0, 0, SRCCOPY);
+      DC := 0;
+    end
     else
+    begin
+      // Scaled: on the graphics card with Direct2D (cubic filtering for the
+      // smooth view), in a child window laid over the picture, which takes
+      // about 1 ms where GDI's HALFTONE needs 6 ms or more for a 1080p
+      // picture. GDI stays as the fallback, and draws while a notice banner
+      // lies over the picture.
+      if (FNotice = '') and ((FSurface = nil) or not FSurface.Disabled) then
+      begin
+        if FSurface = nil then
+        begin
+          FSurface := TD2DSurface.Create(Self);
+          FSurface.Parent := Self;
+        end;
+        if (FSurface.Left <> FDest.Left) or (FSurface.Top <> FDest.Top) or
+           (FSurface.Width <> FDest.Width) or (FSurface.Height <> FDest.Height) then
+          FSurface.SetBounds(FDest.Left, FDest.Top, FDest.Width, FDest.Height);
+        if not FSurface.Visible then
+        begin
+          FSurface.Visible := True;
+          FSurface.SendToBack;  // tool bar, screen strip etc. stay on top
+        end;
+        FSurface.HandleNeeded;
+        OnSurface := FSurface.Render(FScreen, FViewMode = vmFitSharp);
+        if OnSurface then
+          DC := 0;
+      end;
+    end;
+    if DC <> 0 then
     begin
       // HALFTONE gives the smooth, high-quality scaling (the default); the
       // sharp choice copies plain pixels, crisper but more jagged
@@ -1793,7 +1965,12 @@ begin
         FScreen.Canvas.Handle, 0, 0, FScreen.Width, FScreen.Height, SRCCOPY);
     end;
   end;
+  if (FSurface <> nil) and FSurface.Visible and not OnSurface then
+    FSurface.Visible := False;
   DrawNotice;
+  // The surface shows the picture itself; leave its part of the window alone
+  if OnSurface then
+    ExcludeClipRect(Canvas.Handle, FDest.Left, FDest.Top, FDest.Right, FDest.Bottom);
   BitBlt(Canvas.Handle, 0, Bar, FBack.Width, FBack.Height, FBack.Canvas.Handle, 0, 0,
     SRCCOPY);
 end;
@@ -1807,6 +1984,8 @@ begin
   // a repaint, focus change, or when the other side moves the real cursor).
   // Only pass on real movement, so the remote cursor is not nudged back and
   // forth, which made the picture jump.
+  if FLocked then
+    Exit;  // gaming mode: raw mouse counts go instead (HandleRawInput)
   if not Assigned(FOnInput) or not ToRemote(X, Y, RX, RY) then
     Exit;
   // Pushing against the left or right edge of the picture: the session may
@@ -1870,12 +2049,19 @@ begin
   // not get the focus by itself)
   if (Parent <> nil) and HandleAllocated and (Winapi.Windows.GetFocus <> Handle) then
     FocusPicture;
+  if FLocked then
+    Exit;  // gaming mode: the raw buttons go instead
   Emit(ikMouseDown, X, Y, ButtonCode(Button));
+  // Gaming mode: a click into a game is often what makes it take the mouse
+  if FGameOn then
+    UpdateLock;
 end;
 
 procedure TViewerForm.HandleMouseUp(Sender: TObject; Button: TMouseButton;
   Shift: TShiftState; X, Y: Integer);
 begin
+  if FLocked then
+    Exit;
   Emit(ikMouseUp, X, Y, ButtonCode(Button));
 end;
 
@@ -1884,9 +2070,11 @@ procedure TViewerForm.HandleWheel(Sender: TObject; Shift: TShiftState;
 var
   P: TPoint;
 begin
+  Handled := True;
+  if FLocked then
+    Exit;
   P := ScreenToClient(MousePos);
   Emit(ikWheel, P.X, P.Y, WheelDelta);
-  Handled := True;
 end;
 
 procedure TViewerForm.HandleKeyDown(Sender: TObject; var Key: Word;
@@ -1901,6 +2089,12 @@ begin
     FullClick(Self);
     Exit;
   end;
+  // Gaming mode: the keys go by scan code from raw input (HandleRawInput)
+  if FRawOn then
+  begin
+    Key := 0;
+    Exit;
+  end;
   P := ScreenToClient(Mouse.CursorPos);
   Emit(ikKeyDown, P.X, P.Y, Key);
   Key := 0;  // keep Tab, arrows and Alt from acting on this window
@@ -1911,7 +2105,7 @@ procedure TViewerForm.HandleKeyUp(Sender: TObject; var Key: Word;
 var
   P: TPoint;
 begin
-  if Key = VK_F11 then
+  if (Key = VK_F11) or FRawOn then
   begin
     Key := 0;
     Exit;
@@ -1927,6 +2121,312 @@ begin
   // character too: when the screen list still has the focus, a letter would
   // otherwise pick another screen.
   Key := #0;
+end;
+
+{ Gaming mode }
+
+procedure TViewerForm.SetGamingState(AAvailable, AOn, APointerHidden, ARelay,
+  AControl: Boolean; ATopFps: Integer);
+begin
+  FGameAvail := AAvailable;
+  FGameRelay := ARelay;
+  FGameControl := AControl;
+  if ATopFps > 0 then
+    FGameTop := ATopFps;
+  if AOn and not FGameOn then
+    FLockForce := -1;  // a fresh start: the lock follows the game again
+  FGameOn := AOn and AControl;
+  FPointerHidden := APointerHidden;
+  UpdateGaming;
+end;
+
+procedure TViewerForm.GameClick(Sender: TObject);
+var
+  Why: string;
+begin
+  FocusPicture;
+  if FGameOn then
+  begin
+    if Assigned(FOnGaming) then
+      FOnGaming(Self, False);
+    Exit;
+  end;
+  if FGameRelay then
+    Why := 'Gaming mode needs the direct link between the two PCs. This session ' +
+      'goes through the Reach Out server, which adds delay and (free) passes on ' +
+      'only about 2 Mbit/s, so gaming mode is not available now. It works when ' +
+      'the two PCs can reach each other directly (the bar then says "direct").'
+  else if not FGameAvail then
+    Why := 'The other PC has an older Reach Out without gaming mode. It is ' +
+      'available once Reach Out is updated there.'
+  else if not FGameControl then
+    Why := 'Gaming mode needs control of the other PC (not view only, not paused).'
+  else
+    Why := '';
+  if Why <> '' then
+  begin
+    FInDialog := True;
+    try
+      ReachMessageDlg(Why, mtInformation, [mbOK], 0);
+    finally
+      FInDialog := False;
+    end;
+    AfterDialog;
+    Exit;
+  end;
+  if Assigned(FOnGaming) then
+    FOnGaming(Self, True);
+end;
+
+procedure TViewerForm.UpdateGaming;
+var
+  Cap: string;
+begin
+  if FGameOn then
+  begin
+    Cap := 'Gaming on';
+    FGameBtn.GlyphColor := $0050C878;  // green
+    FGameBtn.Hint := Format('Gaming mode is on: starts at 60 frames a second and ' +
+      'goes up to %d only while the link and the other PC keep up easily. A game ' +
+      'that hides the mouse gets it held in the picture; Ctrl+Alt+G frees it or ' +
+      'holds it. Click to turn gaming mode off.', [Max(FGameTop, 60)]);
+  end
+  else
+  begin
+    Cap := 'Gaming';
+    FGameBtn.GlyphColor := clNone;
+    if FGameRelay then
+      FGameBtn.Hint := 'Gaming mode is not available: this session goes through ' +
+        'the server. It needs the direct link.'
+    else
+      FGameBtn.Hint := 'Gaming mode: as little delay as possible, up to 120 frames ' +
+        'a second when the other screen and the link allow it, and the mouse held ' +
+        'in the picture while a game uses it (Ctrl+Alt+G frees it). Needs the ' +
+        'direct link.';
+  end;
+  if FGameBtn.Caption <> Cap then
+  begin
+    FGameBtn.Caption := Cap;
+    LayoutBar;
+  end;
+  FGameBtn.Invalidate;
+  SetRaw(FGameOn);
+  FGameTimer.Enabled := FGameOn or FLocked or ((FGameTip <> nil) and FGameTip.Visible);
+  UpdateLock;
+end;
+
+procedure TViewerForm.SetRaw(AOn: Boolean);
+var
+  Dev: array[0..1] of TRawInputDeviceRec;
+  I: Integer;
+begin
+  if not HandleAllocated or (AOn = FRawOn) then
+    Exit;
+  // Mouse (1, 2) and keyboard (1, 6), to this window, only while Reach Out is
+  // in front. No RIDEV_NOLEGACY: chat and the other windows keep their keys.
+  FillChar(Dev, SizeOf(Dev), 0);
+  for I := 0 to 1 do
+  begin
+    Dev[I].usUsagePage := 1;
+    if AOn then
+      Dev[I].hwndTarget := Handle
+    else
+    begin
+      Dev[I].dwFlags := RIDEV_REMOVE;
+      Dev[I].hwndTarget := 0;
+    end;
+  end;
+  Dev[0].usUsage := 2;
+  Dev[1].usUsage := 6;
+  if RegisterRawInputDevicesReach(@Dev[0], 2, SizeOf(TRawInputDeviceRec)) then
+    FRawOn := AOn
+  else if not AOn then
+    FRawOn := False;
+end;
+
+function TViewerForm.PictureHasKeys: Boolean;
+begin
+  // This viewer is the window in front and has the keyboard (not the chat
+  // window, not another program)
+  Result := HandleAllocated and ((Winapi.Windows.GetFocus = Handle) or
+    IsChild(Handle, Winapi.Windows.GetFocus)) and
+    (GetForegroundWindow = GetAncestor(Handle, GA_ROOT));
+end;
+
+procedure TViewerForm.UpdateLock;
+var
+  Want: Boolean;
+  C: TPoint;
+  R, Cur: TRect;
+begin
+  UpdateDest;
+  Want := FGameOn and PictureHasKeys and (FDest.Width > 0) and not FInDialog and
+    ((FLockForce = 1) or ((FLockForce = -1) and FPointerHidden));
+  if Want then
+  begin
+    // Held in a tiny box in the middle of the picture: raw input still gets
+    // every movement, and a click can never land outside the picture
+    C := ClientToScreen(Point(FDest.Left + FDest.Width div 2,
+      FDest.Top + FDest.Height div 2));
+    R := Rect(C.X, C.Y, C.X + 1, C.Y + 1);
+    if not FLocked then
+    begin
+      FLocked := True;
+      SetCursorPos(C.X, C.Y);
+      Winapi.Windows.SetCursor(0);
+      ShowGameTip('The game has the mouse.  Ctrl+Alt+G gives it back to you.');
+    end;
+    // Windows drops the hold when another window takes it: put it back
+    if not GetClipCursor(Cur) or (Cur <> R) then
+      ClipCursor(@R);
+  end
+  else if FLocked then
+  begin
+    FLocked := False;
+    ClipCursor(nil);
+    Winapi.Windows.SetCursor(LoadCursor(0, IDC_ARROW));
+  end;
+  FGameTimer.Enabled := FGameOn or FLocked or ((FGameTip <> nil) and FGameTip.Visible);
+end;
+
+procedure TViewerForm.ShowGameTip(const AText: string);
+var
+  L: TLabel;
+begin
+  if FGameTip = nil then
+  begin
+    FGameTip := TPanel.Create(Self);
+    FGameTip.Parent := Self;
+    FGameTip.Align := alNone;
+    FGameTip.BevelOuter := bvNone;
+    FGameTip.ParentBackground := False;
+    FGameTip.StyleElements := [];
+    FGameTip.Color := $00302820;
+    FGameTip.Caption := '';
+    L := TLabel.Create(FGameTip);
+    L.Parent := FGameTip;
+    L.Align := alClient;
+    L.Alignment := taCenter;
+    L.Layout := tlCenter;
+    L.Font.Name := 'Segoe UI';
+    L.Font.Height := -15;
+    L.Font.Color := clWhite;
+    L.Transparent := True;
+    L.Tag := 1;
+  end;
+  if (FGameTip.ControlCount > 0) and (FGameTip.Controls[0] is TLabel) then
+    TLabel(FGameTip.Controls[0]).Caption := AText;
+  FGameTip.SetBounds((ClientWidth - 520) div 2, BarHeight + 16, 520, 40);
+  FGameTip.Visible := True;
+  FGameTip.BringToFront;
+  FGameTipUntil := GetTickCount64 + 3000;
+  FGameTimer.Enabled := True;
+end;
+
+procedure TViewerForm.GameTick(Sender: TObject);
+begin
+  // Keeps the hold right: lost focus (Alt+Tab, the chat window) frees the
+  // mouse at once, coming back holds it again while the game still has it
+  UpdateLock;
+  if (FGameTip <> nil) and FGameTip.Visible and (GetTickCount64 >= FGameTipUntil) then
+  begin
+    FGameTip.Visible := False;
+    if HandleAllocated then
+      InvalidateRect(Handle, nil, False);
+  end;
+  FGameTimer.Enabled := FGameOn or FLocked or ((FGameTip <> nil) and FGameTip.Visible);
+end;
+
+procedure TViewerForm.HandleRawInput(AInput: LPARAM);
+const
+  // Left, right, middle, X1, X2 (the codes ikMouseButton uses)
+  DownFlag: array[0..4] of Word = (RI_LEFT_DOWN, RI_RIGHT_DOWN, RI_MIDDLE_DOWN,
+    RI_X1_DOWN, RI_X2_DOWN);
+  UpFlag: array[0..4] of Word = (RI_LEFT_UP, RI_RIGHT_UP, RI_MIDDLE_UP,
+    RI_X1_UP, RI_X2_UP);
+var
+  Raw: TRawInputRec;
+  Size: UINT;
+  I: Integer;
+  Down, Ctrl, Alt: Boolean;
+  Data: Integer;
+begin
+  Size := SizeOf(Raw);
+  FillChar(Raw, SizeOf(Raw), 0);
+  if GetRawInputDataReach(THandle(AInput), RID_INPUT, @Raw, Size,
+    SizeOf(TRawInputHeaderRec)) = UINT(-1) then
+    Exit;
+  if not FGameOn or not Assigned(FOnInput) or not PictureHasKeys then
+    Exit;
+  case Raw.Header.dwType of
+    RIM_TYPEMOUSE:
+      begin
+        if not FLocked then
+          Exit;  // free mouse: positions, as always (HandleMouseMove)
+        // Movement as counts (a pen or remote desktop gives absolute ones:
+        // those stay with the normal path)
+        if ((Raw.Mouse.usFlags and MOUSE_MOVE_ABSOLUTE) = 0) and
+           ((Raw.Mouse.lLastX <> 0) or (Raw.Mouse.lLastY <> 0)) then
+          FOnInput(ikMouseRel, SmallInt(EnsureRange(Raw.Mouse.lLastX, -32000, 32000)),
+            SmallInt(EnsureRange(Raw.Mouse.lLastY, -32000, 32000)), 0);
+        for I := 0 to 4 do
+        begin
+          if (Raw.Mouse.usButtonFlags and DownFlag[I]) <> 0 then
+            FOnInput(ikMouseButton, 0, 0, I);
+          if (Raw.Mouse.usButtonFlags and UpFlag[I]) <> 0 then
+            FOnInput(ikMouseButton, 0, 0, I or gbUp);
+        end;
+        if (Raw.Mouse.usButtonFlags and RI_WHEEL) <> 0 then
+          FOnInput(ikMouseWheelHere, 0, 0, SmallInt(Raw.Mouse.usButtonData));
+        if (Raw.Mouse.usButtonFlags and RI_HWHEEL) <> 0 then
+          FOnInput(ikMouseWheelHere, 1, 0, SmallInt(Raw.Mouse.usButtonData));
+      end;
+    RIM_TYPEKEYBOARD:
+      begin
+        if Raw.Keyboard.VKey = $FF then
+          Exit;  // a made-up key Windows adds around some others (NumLock games)
+        Down := (Raw.Keyboard.Flags and RI_KEY_BREAK) = 0;
+        // Ours, not the other PC's: F11 (full screen, handled in HandleKeyDown)
+        // and Ctrl+Alt+G (free / hold the mouse)
+        if Raw.Keyboard.VKey = VK_F11 then
+          Exit;
+        Ctrl := GetKeyState(VK_CONTROL) < 0;
+        Alt := GetKeyState(VK_MENU) < 0;
+        if (Raw.Keyboard.VKey = Ord('G')) and Ctrl and Alt then
+        begin
+          if Down then
+          begin
+            if FLocked then
+            begin
+              FLockForce := 0;
+              ShowGameTip('Mouse free.  Ctrl+Alt+G holds it in the picture again.');
+            end
+            else
+              FLockForce := 1;
+            UpdateLock;
+          end;
+          Exit;
+        end;
+        // By scan code (the key's place, which games use); Pause and keys
+        // without a scan code by virtual key, as before
+        if ((Raw.Keyboard.Flags and RI_KEY_E1) <> 0) or (Raw.Keyboard.MakeCode = 0) or
+           (Raw.Keyboard.MakeCode > $FF) then
+        begin
+          if Down then
+            FOnInput(ikKeyDown, 0, 0, Raw.Keyboard.VKey)
+          else
+            FOnInput(ikKeyUp, 0, 0, Raw.Keyboard.VKey);
+          Exit;
+        end;
+        Data := Raw.Keyboard.MakeCode;
+        if (Raw.Keyboard.Flags and RI_KEY_E0) <> 0 then
+          Data := Data or gsExtended;
+        if Down then
+          FOnInput(ikScanDown, SmallInt(Raw.Keyboard.VKey), 0, Data)
+        else
+          FOnInput(ikScanUp, SmallInt(Raw.Keyboard.VKey), 0, Data);
+      end;
+  end;
 end;
 
 procedure TViewerForm.HandleClose(Sender: TObject; var Action: TCloseAction);

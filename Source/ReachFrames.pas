@@ -51,7 +51,8 @@ const
   // Reliable message kinds (TMsgChannel), used in both directions
   mkChat        = 1;      // UTF-8 text; long texts come in parts (mfMore)
   mkClipboard   = 2;      // UTF-8 clipboard text, in parts like chat
-  mkFileOffer   = 3;      // [id:4][size:8][UTF-8 file name]
+  mkFileOffer   = 3;      // [id:4][size:8][UTF-8 file name]; a file from a dropped
+                          // folder has a relative path with '/' ("Folder/a/b.txt")
   mkFileData    = 4;      // [id:4][bytes]
   mkFileEnd     = 5;      // [id:4]
   mkFileCancel  = 6;      // [id:4]
@@ -79,6 +80,30 @@ const
   mkScriptOut   = 25;     // host -> viewer: UTF-8 "id TAB start|out|reconnect|done|err
                           // TAB text", in parts
   mkScriptStop  = 26;     // viewer -> host: UTF-8 id; stop that script
+  // Shared clipboard (pictures, files) and file transfer extras, both ways.
+  // An older Reach Out ignores these kinds, so nothing is sent it cannot use.
+  mkClipImage   = 27;     // PNG of the picture on the clipboard, in parts
+  mkClipFiles   = 28;     // files were copied: [batch:4][total:8][count:4] then
+                          // UTF-8 top-level names (files or folders), LF between
+  mkClipFetch   = 29;     // answer to 28: [batch:4] send me that batch
+  mkClipFileOffer = 30;   // [id:4][size:8][batch:4][UTF-8 relative path, '/'];
+                          // its data, end and cancel are mkFileData/End/Cancel
+  mkClipFilesDone = 31;   // [batch:4] every file of the batch was sent
+  mkFileRefuse  = 32;     // receiver -> sender: [id:4] stop sending that file
+                          // (the person cancelled it there)
+  mkGaming      = 33;     // gaming mode. viewer -> host: [on:1].
+                          // host -> viewer: [flags:1][top fps:1][screen Hz:1],
+                          // flags gfAvailable/gfOn/gfPointerHidden/gfRelay;
+                          // sent once when the session starts (announce: this
+                          // PC has gaming mode), on every change, and as the
+                          // answer to a request. An older PC ignores it.
+
+  // mkGaming flags (host -> viewer)
+  gfAvailable     = 1;    // this helped PC knows gaming mode
+  gfOn            = 2;    // gaming mode is on now
+  gfPointerHidden = 4;    // a program (a game) hid the mouse pointer: lock it
+  gfRelay         = 8;    // refused / switched off: the link goes through the
+                          // server; gaming mode needs the direct link
 
   // First byte of every screen frame blob
   fmtTiles = 0;           // then the zlib tile update (ReachCapture)
@@ -109,6 +134,15 @@ const
   ikWheel     = 4;        // Data: wheel delta
   ikKeyDown   = 5;        // Data: virtual key code
   ikKeyUp     = 6;
+  // Gaming mode only (sent after the host said gfOn; an older host ignores them)
+  ikMouseRel  = 7;        // X, Y: how far the mouse moved (counts), no position
+  ikMouseButton = 8;      // Data: button 0 left, 1 right, 2 middle, 3 X1, 4 X2,
+                          // plus gbUp for a release; where the pointer is now
+  ikMouseWheelHere = 9;   // Data: wheel delta; X = 1 for the sideways wheel
+  ikScanDown  = 10;       // Data: scan code, plus gsExtended for an E0 key;
+  ikScanUp    = 11;       // X: the virtual key (for Ctrl+Alt+End and the log)
+  gbUp        = $100;
+  gsExtended  = $100;
 
 type
   TInputEvent = packed record

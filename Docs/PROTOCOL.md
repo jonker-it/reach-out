@@ -1155,3 +1155,79 @@ without a port gets `:8445`, and backup relays are probed on 8445. No
 protocol change: the relay still announces its real ports in `PORTS`, so a
 relay that keeps `TcpPort=8443,...` in its ReachRelay.ini keeps working with
 new clients, and old clients learn 8445 from a new relay.
+
+## Shared clipboard: pictures and copied files; folders (2026-12-15)
+
+Channel kinds (PKT_MSG), both directions. A Reach Out without them ignores
+unknown kinds, and copied files are only sent after the other PC asks for
+them, so mixing versions is safe: an older PC simply gets no pictures or
+copied files.
+
+| Kind | Payload |
+|---|---|
+| `mkClipImage` = 27 | PNG (24-bit) of the picture on the clipboard, in parts (mfMore), at most 16 MB and 40 million pixels. Sent a few parts at a time (like files). A newer picture ends the old one early with an empty last part; the receiver cannot read the cut-short PNG and skips it |
+| `mkClipFiles` = 28 | Files were copied (CF_HDROP): `[batch:4][total bytes:8][file count:4]` then UTF-8 top-level names (files or folders), LF between. Only when the files (folders expanded) are at most 2000 and 200 MB together; larger copies are not offered (the person drags them onto the window instead) |
+| `mkClipFetch` = 29 | Answer to 28: `[batch:4]` send me that batch. The receiver asks at once when clipboard sharing is on. The sender only sends the last batch it offered |
+| `mkClipFileOffer` = 30 | `[id:4][size:8][batch:4][UTF-8 relative path with '/']`; then `mkFileData` / `mkFileEnd` / `mkFileCancel` with the same id, as for ordinary files. The receiver saves into its own temporary folder (`%TEMP%\Reach Out\Clipboard\<session>\<batch>`, cleared after a day) |
+| `mkClipFilesDone` = 31 | `[batch:4]` every file of the batch was sent (comes after the last `mkFileEnd`). The receiver puts the top-level items on its clipboard as CF_HDROP, if this is still the latest batch, so Ctrl+V pastes them |
+| `mkFileRefuse` = 32 | receiver -> sender `[id:4]`: the person cancelled the incoming file; the sender stops it and drops its queue. An older sender ignores it (the receiver ignores the rest of that file anyway) |
+
+No echo: after putting something from the other PC on its clipboard, a PC
+remembers the clipboard sequence number (GetClipboardSequenceNumber) and does
+not share that change back. Order when the clipboard has several formats:
+files, then text, then a picture (Excel puts text and a picture).
+
+`mkFileOffer` (3): the name may now be a relative path with `/`, for files of
+a dropped folder (`Folder/sub/a.txt`). The receiver makes the folders inside
+Downloads\Reach Out; every part is cleaned (no drive, no `..`, no characters
+Windows refuses). An older receiver keeps only the file name.
+
+The Unicode text clipboard (`mkClipboard` = 2) is unchanged. At the sign-in
+screen (SYSTEM) the helped PC ignores 27-32 like the other clipboard and file
+kinds.
+
+## Gaming mode (2026-12-15)
+
+Free and Pro, **direct link only**. The helper turns it on with the Gaming
+button; the helped PC refuses it (and switches it off mid-session) while the
+link goes through the relay. Mixing versions is safe: an older helped PC never
+sends `mkGaming`, so the helper's button explains that the other PC needs a
+newer Reach Out, and the new input kinds are only sent after the helped PC said
+`gfOn`.
+
+### Channel kind `mkGaming` = 33 (PKT_MSG)
+
+| Direction | Payload |
+|---|---|
+| viewer -> host | `[on:1]` 1 = please turn gaming mode on, 0 = off |
+| host -> viewer | `[flags:1][top fps:1][screen Hz:1]`. Sent once right after the person allows the session (announce: this PC has gaming mode), as the answer to every request, when the frame-rate level changes, and when the mouse pointer is hidden or shown again. Flags: `gfAvailable` = 1 (always set), `gfOn` = 2, `gfPointerHidden` = 4 (a program, usually a game, hid the pointer: the helper locks its mouse), `gfRelay` = 8 (refused or switched off because the link goes through the relay). `top fps` = the highest rate gaming mode may reach (screen refresh rate, 60..120); `screen Hz` = the shared screen's refresh rate |
+
+### Input kinds (TInputEvent in PKT_INPUT, unchanged layout)
+
+| Kind | Meaning |
+|---|---|
+| `ikMouseRel` = 7 | X, Y = mouse movement in counts (SendInput relative move). The viewer gathers raw-input counts for 3 ms per event |
+| `ikMouseButton` = 8 | Data = button (0 left, 1 right, 2 middle, 3 X1, 4 X2) plus `gbUp` = $100 for a release; at the pointer's current place (no move first) |
+| `ikMouseWheelHere` = 9 | Data = wheel delta; X = 1 for the sideways wheel; at the pointer's current place |
+| `ikScanDown` = 10 / `ikScanUp` = 11 | Data = scan code (low byte) plus `gsExtended` = $100 for an E0 key; X = the virtual key (the host uses it only for Ctrl+Alt+End = Ctrl+Alt+Del). Host: SendInput with KEYEVENTF_SCANCODE. Pause (E1) and keys without a scan code still go as `ikKeyDown`/`ikKeyUp` |
+
+The viewer sends kinds 7-9 only while its mouse is locked (pointer lock:
+the helped PC reported `gfPointerHidden`, or the helper pressed Ctrl+Alt+G);
+otherwise the mouse stays absolute (kinds 1-4). Keys go as 10/11 the whole
+time gaming mode is on. Ctrl+Alt+G and F11 stay on the helper's PC.
+
+### Frame rate and encoder (host side, no wire change)
+
+- Levels 30 / 60 / top. Gaming mode starts at the rate the session has (60, or
+  30 on a weak link) and only steps up to the top rate after three clean
+  2-second looks (no frames waiting for room, capture + encode under 60% of
+  the frame time: 5 ms at 120); two bad looks step down again. Outside gaming
+  mode the top is 60 as before.
+- Bitrate 0.05 bit per pixel per frame at the top level (1080p120 about
+  12 Mbit/s, capped at 20), so 120 costs about a quarter more than 60.
+- Encoder: CODECAPI_AVEncCommonQualityVsSpeed = 0 (fastest), hardware too.
+- At most 3 frames in flight instead of 4: less queued on the link.
+- A thread with a high-resolution waitable timer posts a tick every 2 ms; with
+  graphics-card capture an unchanged screen costs almost nothing (DXGI
+  timeout = keep the last picture), so a new frame goes out within ~2 ms of
+  being drawn.

@@ -12,6 +12,7 @@ uses
   ReachFrames in 'ReachFrames.pas',
   ReachCapture in 'ReachCapture.pas',
   ReachViewer in 'ReachViewer.pas',
+  ReachD2D in 'ReachD2D.pas',
   ReachDiag in 'ReachDiag.pas',
   ReachConsent in 'ReachConsent.pas',
   ReachSession in 'ReachSession.pas',

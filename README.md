@@ -32,10 +32,20 @@ without the Pro parts.
 - **Consent first:** the helped person chooses View only, Allow control or
   Deny, can pause or stop at any time, and an on-screen bar shows that a
   session is running.
-- **Fast picture:** up to **60 frames per second**, H.264 video encoded on the
-  graphics card when it can (see below), or changed tiles only.
-- Chat, shared clipboard, **file transfer** both ways, sound from the helped
-  PC, choice of screen on multi-monitor PCs.
+- **Fast picture:** up to **60 frames per second** (up to **120** in gaming
+  mode), H.264 video encoded *and* decoded on the graphics card when it can
+  (see below), or changed tiles only. The helper's window draws the scaled
+  picture with Direct2D.
+- **Gaming mode** (free): play a game on the other PC with as little delay as
+  possible. It starts at 60 fps and only steps up to the other screen's
+  refresh rate (at most 120) while the link and that PC keep up easily; keys
+  go by scan code, and while a game hides the mouse pointer your mouse is held
+  in the picture and sends raw movements (Ctrl+Alt+G frees it). Keyboard and
+  mouse; direct link only.
+- Chat, **shared clipboard** (text, pictures and copied files: copy in
+  Explorer on one PC, paste on the other), **file transfer** both ways with
+  whole folders by drag and drop, sound from the helped PC, choice of screen
+  on multi-monitor PCs.
 - **Restart and reconnect:** restart the helped PC and get back in at the
   Windows sign-in screen, with a one-time ticket instead of a new consent.
 - Optional support service for UAC prompts and the secure desktop, only
@@ -85,6 +95,35 @@ cannot be reached.
   helped PC picks 60 or 30 fps by itself from how busy the PC and link are.
 - Input events are numbered and resent until acknowledged, and applied once,
   in order.
+- **On the helper's side** the H.264 stream is decoded with **DXVA** (a D3D11
+  device handed to the Media Foundation decoder) and the scaled picture is
+  drawn by **Direct2D** with cubic filtering in a child window over the
+  picture (about 1.4 ms per 1080p frame instead of 6 ms with GDI). Software
+  decoding and GDI stay as automatic fallbacks.
+
+**Gaming mode.** Turned on by the helper, refused while the session goes
+through the server (it needs the direct link).
+- Frame rate in steps 30 / 60 / top, where top is the helped screen's refresh
+  rate (at most 120). It starts where the session is and only goes up after
+  three clean two-second looks (no frames waiting for room, capture + encode
+  under 60% of the frame time); two bad looks step down again. A steady 60
+  beats a stuttering 120, and 120 costs about a quarter more bandwidth than
+  60, not double.
+- A thread with a **high-resolution waitable timer** ticks every 2 ms (a
+  Windows timer would give 10-16 ms while Reach Out is minimized). With
+  Desktop Duplication an unchanged screen costs almost nothing, so a new game
+  frame leaves within about 2 ms of being drawn.
+- Fastest encoder setting (hardware encoders too) and at most 3 frames queued
+  on the link instead of 4.
+- Input: **raw input** on the helper's PC. Keys go as **scan codes**
+  (`KEYEVENTF_SCANCODE`), which games read. When a game on the helped PC hides
+  the pointer, the helper's mouse is locked in the picture (`ClipCursor`) and
+  sends **relative movement**, gathered for 3 ms, plus buttons (including the
+  side buttons) and wheel without any absolute jump.
+
+**Shared clipboard.** Text, pictures (PNG) and files copied in Explorer
+(offered first, sent only when the other PC asks; at most 2000 files and
+200 MB, then Ctrl+V pastes them). Dropped folders go with their contents.
 
 **Sound.** WASAPI loopback of what the helped PC plays, mono 16 kHz, G.711
 mu-law in 20 ms packets that are never resent (a lost packet is a tiny gap,
@@ -98,7 +137,8 @@ The full wire protocol is in [Docs/PROTOCOL.md](Docs/PROTOCOL.md).
 | | Open edition (this source) | Reach Out Pro |
 |---|---|---|
 | Screen sharing, control, consent, pause/stop | yes | yes |
-| Chat, clipboard, file transfer, sound, several screens | yes | yes |
+| Chat, clipboard (text, pictures, files), file transfer, sound, several screens | yes | yes |
+| Gaming mode (up to 120 fps, raw mouse and keys) | yes | yes |
 | Restart and reconnect, sign-in screen, support service | yes | yes |
 | Address book with sync, history, session reports | yes | yes |
 | IT menu: health checks, clean-up, scripts | - | yes |

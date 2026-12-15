@@ -159,6 +159,7 @@
         <DCCReference Include="ReachFrames.pas"/>
         <DCCReference Include="ReachCapture.pas"/>
         <DCCReference Include="ReachViewer.pas"/>
+        <DCCReference Include="ReachD2D.pas"/>
         <DCCReference Include="ReachDiag.pas"/>
         <DCCReference Include="ReachConsent.pas"/>
         <DCCReference Include="ReachSession.pas"/>

@@ -25,12 +25,15 @@ type
     FDup: TObject;       // graphics-card capture (TDesktopDup), nil = use GDI
     FDupNextTry: UInt64; // when to try setting up graphics-card capture again
     FSource: string;     // 'gpu' or 'gdi': how the last picture was taken
+    FSame: Boolean;      // the last Grab found nothing new (graphics-card capture)
     FArea: TRect;        // the screen being shared; empty = the main screen
     FAllowSecureDesktop: Boolean; // only the privileged service capture worker
     /// Takes the current picture of the shared screen into FCur, cursor drawn in.
     function Grab(out W, H: Integer): Boolean;
   public
     property Diag: string read FDiag;
+    /// 'gpu' or 'gdi': how the last picture was taken
+    property Source: string read FSource;
     property AllowSecureDesktop: Boolean read FAllowSecureDesktop
       write FAllowSecureDesktop;
     constructor Create;
@@ -57,6 +60,14 @@ function UserDesktopActive: Boolean;
 /// Replays one input event on this PC with SendInput. Positions are relative
 /// to the shared screen (see TScreenCapturer.SetArea).
 procedure ReplayInput(const AEvent: TInputEvent);
+
+/// Gaming mode: refresh rate (Hz) of the shared screen; 60 when Windows does
+/// not say.
+function SharedRefreshRate: Integer;
+
+/// Gaming mode: True when a program (usually a game that took the mouse) has
+/// hidden the mouse pointer on this PC.
+function PointerHidden: Boolean;
 
 /// Starts the local privileged desktop broker used by ReachService's /agent
 /// process. It does not register with the relay or create a Reach ID.
@@ -105,7 +116,11 @@ implementation
 
 uses
   Winapi.D3DCommon, Winapi.D3D11, Winapi.DXGI, Winapi.DXGI1_2, Winapi.DxgiType,
-  Winapi.DxgiFormat, Winapi.ActiveX, System.IOUtils, ReachAgentLaunch;
+  Winapi.DxgiFormat, Winapi.ActiveX, Winapi.MultiMon, System.IOUtils, ReachAgentLaunch;
+
+const
+  MOUSEEVENTF_XDOWN = $0080;  // not in Winapi.Windows
+  MOUSEEVENTF_XUP   = $0100;
 
 const
   TileSize = 64;
@@ -538,13 +553,16 @@ type
     FW, FH: Integer;
     FClean: TBytes;      // the last screen picture, BGRA, without the cursor
     FHaveClean: Boolean;
+    FDelivered: Boolean; // FClean was copied into the bitmap at least once
   public
     /// Raises when graphics-card capture is not possible here.
     constructor Create(AX, AY, AW, AH: Integer);
     /// Puts the current screen into ABitmap (AW x AH, pf32bit). False when no
     /// picture is available yet; ALost then says whether this capture is broken
     /// (a desktop switch or resolution change) and must be set up again.
-    function CopyTo(ABitmap: TBitmap; out ALost: Boolean): Boolean;
+    /// ASame: Windows reported nothing new (no picture, no mouse move) since
+    /// the last call, so ABitmap was left as it was (it already holds it).
+    function CopyTo(ABitmap: TBitmap; out ALost, ASame: Boolean): Boolean;
   end;
 
 procedure DxCheck(AHr: HRESULT; const AWhat: string);
@@ -614,7 +632,7 @@ begin
   SetLength(FClean, AW * AH * 4);
 end;
 
-function TDesktopDup.CopyTo(ABitmap: TBitmap; out ALost: Boolean): Boolean;
+function TDesktopDup.CopyTo(ABitmap: TBitmap; out ALost, ASame: Boolean): Boolean;
 var
   Info: DXGI_OUTDUPL_FRAME_INFO;
   Res: IDXGIResource;
@@ -627,10 +645,21 @@ var
 begin
   Result := False;
   ALost := False;
+  ASame := False;
   Res := nil;
   Hr := FDup.AcquireNextFrame(0, Info, Res);
   if Hr = DxgiWaitTimeout then
-    // Nothing new on screen: the last picture still holds
+  begin
+    // Nothing new on screen and the mouse did not move either: the bitmap
+    // still holds the last picture. Gaming mode asks hundreds of times a
+    // second, so skipping the 8 MB copy (and the compare after it) matters.
+    if FHaveClean and FDelivered and (ABitmap.Width = FW) and (ABitmap.Height = FH) then
+    begin
+      ASame := True;
+      Result := True;
+      Exit;
+    end;
+  end
   else if Failed(Hr) then
   begin
     ALost := True;
@@ -664,6 +693,7 @@ begin
   GetRows(ABitmap, Row0, Stride);
   for Row := 0 to FH - 1 do
     Move(FClean[Row * FW * 4], (Row0 + NativeInt(Row) * Stride)^, FW * 4);
+  FDelivered := True;
   Result := True;
 end;
 
@@ -1098,6 +1128,7 @@ begin
   try
     // Graphics-card capture first; GDI's BitBlt when that is not possible
     Ok := False;
+    FSame := False;
     if (FDup = nil) and (TThread.GetTickCount64 >= FDupNextTry) then
       try
         FDup := TDesktopDup.Create(OX, OY, W, H);
@@ -1107,7 +1138,7 @@ begin
       end;
     if FDup <> nil then
     begin
-      Ok := TDesktopDup(FDup).CopyTo(FCur, Lost);
+      Ok := TDesktopDup(FDup).CopyTo(FCur, Lost, FSame);
       if Lost then
       begin
         // Desktop switch (UAC, lock) or resolution change: set it up again
@@ -1130,8 +1161,9 @@ begin
     // BitBlt does not include the mouse pointer. Draw it in, so the helper sees
     // the cursor move - without it a still screen looks frozen even though the
     // link is fine, which reads as "not responsive". Wrapped so a failure here can
-    // never abort the whole capture (that would stop all frames).
-    if Ok then
+    // never abort the whole capture (that would stop all frames). Not when
+    // nothing changed: FCur already has the pointer at that same place.
+    if Ok and not FSame then
     try
       Ci.cbSize := SizeOf(Ci);
       if GetCursorInfo(Ci) and (Ci.flags = CURSOR_SHOWING) and (Ci.hCursor <> 0) then
@@ -1178,6 +1210,11 @@ begin
   GetRows(FCur, CurRow0, CurStride);
   GetRows(FPrev, PrevRow0, PrevStride);
   Changed := AFull or FForceAll;
+  if FSame and not Changed then
+  begin
+    FDiag := Format('%s, video, no change (W=%d H=%d)', [FSource, W, H]);
+    Exit;  // Windows says nothing new: no need to compare 8 MB
+  end;
   if not Changed then
     for Row := 0 to H - 1 do
       if not CompareMem(CurRow0 + Row * CurStride, PrevRow0 + Row * PrevStride,
@@ -1420,6 +1457,45 @@ begin
   end;
 end;
 
+function SharedRefreshRate: Integer;
+var
+  Old: NativeInt;
+  P: TPoint;
+  Mon: HMONITOR;
+  Info: TMonitorInfoEx;
+  Mode: TDevMode;
+begin
+  Result := 60;
+  Old := EnterPhysicalPixels;
+  try
+    if GArea.IsEmpty then
+      P := Point(0, 0)  // the main screen
+    else
+      P := Point(GArea.Left + GArea.Width div 2, GArea.Top + GArea.Height div 2);
+    Mon := MonitorFromPoint(P, MONITOR_DEFAULTTOPRIMARY);
+    FillChar(Info, SizeOf(Info), 0);
+    Info.cbSize := SizeOf(Info);
+    if (Mon = 0) or not GetMonitorInfo(Mon, PMonitorInfo(@Info)) then
+      Exit;
+    FillChar(Mode, SizeOf(Mode), 0);
+    Mode.dmSize := SizeOf(Mode);
+    if EnumDisplaySettings(Info.szDevice, DWORD(-1) {ENUM_CURRENT_SETTINGS}, Mode) and
+       (Mode.dmDisplayFrequency > 1) then  // 0 and 1 mean "the hardware default"
+      Result := Mode.dmDisplayFrequency;
+  finally
+    LeavePhysicalPixels(Old);
+  end;
+end;
+
+function PointerHidden: Boolean;
+var
+  Ci: TCursorInfo;
+begin
+  Ci.cbSize := SizeOf(Ci);
+  Result := GetCursorInfo(Ci) and
+    (((Ci.flags and CURSOR_SHOWING) = 0) or (Ci.hCursor = 0));
+end;
+
 procedure ReplayInput(const AEvent: TInputEvent);
 const
   DownFlags: array[0..2] of DWORD =
@@ -1512,6 +1588,61 @@ begin
           Inp.ki.dwFlags := KEYEVENTF_KEYUP;
         if IsExtendedKey(Word(AEvent.Data)) then
           Inp.ki.dwFlags := Inp.ki.dwFlags or KEYEVENTF_EXTENDEDKEY;
+      end;
+    // Gaming mode: the mouse moved by (X, Y) counts, wherever the pointer is.
+    // Games read these through raw input / DirectInput as they would from a
+    // real mouse; no absolute jump that would spin the camera.
+    ikMouseRel:
+      begin
+        Inp.Itype := INPUT_MOUSE;
+        Inp.mi.dx := AEvent.X;
+        Inp.mi.dy := AEvent.Y;
+        Inp.mi.dwFlags := MOUSEEVENTF_MOVE;
+      end;
+    // Gaming mode: a button where the pointer is now (no move first)
+    ikMouseButton:
+      begin
+        Inp.Itype := INPUT_MOUSE;
+        case AEvent.Data and $FF of
+          0..2:
+            if (AEvent.Data and gbUp) <> 0 then
+              Inp.mi.dwFlags := UpFlags[AEvent.Data and $FF]
+            else
+              Inp.mi.dwFlags := DownFlags[AEvent.Data and $FF];
+          3, 4:
+            begin
+              if (AEvent.Data and gbUp) <> 0 then
+                Inp.mi.dwFlags := MOUSEEVENTF_XUP
+              else
+                Inp.mi.dwFlags := MOUSEEVENTF_XDOWN;
+              Inp.mi.mouseData := DWORD((AEvent.Data and $FF) - 2);  // XBUTTON1 = 1, XBUTTON2 = 2
+            end;
+        else
+          Exit;
+        end;
+      end;
+    // Gaming mode: the wheel where the pointer is now; X = 1 for the sideways wheel
+    ikMouseWheelHere:
+      begin
+        Inp.Itype := INPUT_MOUSE;
+        if AEvent.X = 1 then
+          Inp.mi.dwFlags := MOUSEEVENTF_HWHEEL
+        else
+          Inp.mi.dwFlags := MOUSEEVENTF_WHEEL;
+        Inp.mi.mouseData := DWORD(AEvent.Data);
+      end;
+    // Gaming mode: keys by scan code (the key's place on the keyboard), which
+    // is what games read; Data = scan code, plus gsExtended for E0 keys
+    ikScanDown, ikScanUp:
+      begin
+        Inp.Itype := INPUT_KEYBOARD;
+        Inp.ki.wVk := 0;
+        Inp.ki.wScan := Word(AEvent.Data and $FF);
+        Inp.ki.dwFlags := KEYEVENTF_SCANCODE;
+        if (AEvent.Data and gsExtended) <> 0 then
+          Inp.ki.dwFlags := Inp.ki.dwFlags or KEYEVENTF_EXTENDEDKEY;
+        if AEvent.Kind = ikScanUp then
+          Inp.ki.dwFlags := Inp.ki.dwFlags or KEYEVENTF_KEYUP;
       end;
   else
     Exit;
