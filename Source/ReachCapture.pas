@@ -28,6 +28,7 @@ type
     FSame: Boolean;      // the last Grab found nothing new (graphics-card capture)
     FArea: TRect;        // the screen being shared; empty = the main screen
     FAllowSecureDesktop: Boolean; // only the privileged service capture worker
+    FVidW, FVidH: Integer; // size of the last video picture in FPrev, 0 = none
     /// Takes the current picture of the shared screen into FCur, cursor drawn in.
     function Grab(out W, H: Integer): Boolean;
   public
@@ -48,6 +49,10 @@ type
     /// AStride apart, may be negative) when it changed or AFull is set.
     function CaptureVideo(AFull: Boolean; out ABits: PByte;
       out AStride, AW, AH: Integer): Boolean;
+    /// For H.264: the picture the last CaptureVideo returned (still the same
+    /// screen), so it can be encoded again to sharpen it after movement
+    /// stopped. False when there is none (or the screen size changed).
+    function LastVideo(out ABits: PByte; out AStride, AW, AH: Integer): Boolean;
   end;
 
 /// Applies an update from CaptureUpdate to ABitmap, resizing it if needed.
@@ -1233,11 +1238,28 @@ begin
   FForceAll := False;
   FSweep := 0;
   FDiag := Format('%s, video frame (W=%d H=%d)', [FSource, W, H]);
+  FVidW := W;
+  FVidH := H;
   ABits := CurRow0;
   AStride := CurStride;
   AW := W;
   AH := H;
   Result := True;
+end;
+
+function TScreenCapturer.LastVideo(out ABits: PByte; out AStride, AW,
+  AH: Integer): Boolean;
+var
+  Stride: NativeInt;
+begin
+  Result := (FVidW > 0) and not FForceAll and (FPrev.Width = FVidW) and
+    (FPrev.Height = FVidH);
+  if not Result then
+    Exit;
+  GetRows(FPrev, ABits, Stride);
+  AStride := Stride;
+  AW := FVidW;
+  AH := FVidH;
 end;
 
 function TScreenCapturer.CaptureUpdate(AFull: Boolean): TBytes;
@@ -1254,6 +1276,7 @@ var
   Line: TBytes;
 begin
   Result := nil;
+  FVidW := 0;  // tiles change FPrev: no video picture to sharpen any more
   if not UserDesktopActive and not FAllowSecureDesktop then
   begin
     EnterCriticalSection(GPipeLock);

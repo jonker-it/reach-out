@@ -98,6 +98,13 @@ type
     FOnSecureDesktop: Boolean;  // host: UAC / sign-in screen up; tiles meanwhile
     FEncoder: TH264Encoder;
     FEncW, FEncH: Integer;
+    FEncBudget: Integer;     // bytes one frame may take at the normal bitrate
+    // Sharpening after movement (scrolling): the last picture is encoded again
+    // a few times once the screen is still, so the blur of the moving frames
+    // goes away within a fraction of a second
+    FRefineLeft: Integer;    // repeat frames still to send (0 = sharp / idle)
+    FRefineSmall: Integer;   // small repeat frames in a row (converged)
+    FMotionAt: Cardinal;     // timeGetTime of the last changed picture
     FDecoder: TH264Decoder;  // viewer
     FDecW, FDecH: Integer;
     // Sound from the helped PC (ReachAudio)
@@ -1577,10 +1584,22 @@ begin
 end;
 
 function TReachSession.CaptureBlob: TBytes;
+const
+  // Sharpening after movement: start once the screen was still this long
+  // (a short pause mid-scroll does not count), send at most this many repeat
+  // frames, and stop early when two in a row come out this small (fraction
+  // of a normal frame): the encoder then has nothing left to improve
+  RefineDelayMs = 80;
+  RefineFrames = 10;
+  RefineDoneDiv = 16;
+  // A changed picture at least this fraction of a normal frame was probably
+  // squeezed (scrolling, a window moving): sharpen once it stops. Smaller
+  // ones (a blinking caret, a clock) were sent sharp already.
+  RefineArmDiv = 4;
 var
   Bits: PByte;
   Stride, W, H, Kbps: Integer;
-  Key: Boolean;
+  Key, Refine: Boolean;
   Frame: TBytes;
   T0: Cardinal;
   Hdr: array[0..4] of Byte;
@@ -1588,6 +1607,7 @@ var
 begin
   Result := nil;
   Key := False;
+  Refine := False;
   // H.264 video when the helper's PC can show it and this PC can encode it;
   // otherwise (or if anything about it fails) the picture tiles as before
   if FVideoWanted and not FVideoFailed then
@@ -1609,8 +1629,21 @@ begin
   if FVideoWanted and not FVideoFailed and not FOnSecureDesktop then
   begin
     T0 := timeGetTime;
-    if not FCapturer.CaptureVideo(FWantFull, Bits, Stride, W, H) then
-      Exit;  // nothing changed (or no picture this instant): nothing to send
+    if FCapturer.CaptureVideo(FWantFull, Bits, Stride, W, H) then
+      FMotionAt := timeGetTime
+    else
+    begin
+      // Nothing changed. After movement the last picture is still a little
+      // blurred (the encoder had to squeeze every moving frame into the same
+      // bitrate): encode it again a few times, with more bits, until it is
+      // sharp. Not in gaming mode (games move all the time).
+      if FGaming or (FRefineLeft <= 0) or (FEncoder = nil) or
+         (timeGetTime - FMotionAt < RefineDelayMs) or
+         not FCapturer.LastVideo(Bits, Stride, W, H) or
+         (W <> FEncW) or (H <> FEncH) then
+        Exit;  // nothing to send
+      Refine := True;
+    end;
     Inc(FStatGrabMs, timeGetTime - T0);
     Key := FWantFull;
     if (FEncoder = nil) or (W <> FEncW) or (H <> FEncH) then
@@ -1635,6 +1668,8 @@ begin
         FEncoder := TH264Encoder.Create(W, H, LevelFps(FLevel), Kbps, FGaming);
         FEncW := W;
         FEncH := H;
+        FEncBudget := Kbps * 125 div LevelFps(FLevel);
+        FRefineLeft := 0;
         Key := True;
         DiagLog('H.264 encoder: ' + FEncoder.EncoderName);
       except
@@ -1650,7 +1685,30 @@ begin
   if FVideoWanted and not FVideoFailed and not FOnSecureDesktop then
   begin
     try
+      // More bits a second only while sharpening a still picture
+      FEncoder.SetBoost(Refine);
       Frame := FEncoder.Encode(Bits, Stride, Key);
+      if Refine then
+      begin
+        Dec(FRefineLeft);
+        // One small frame says little (the rate control sometimes skips one
+        // and then goes on improving); two in a row: nothing left to improve
+        if Length(Frame) < FEncBudget div RefineDoneDiv then
+        begin
+          Inc(FRefineSmall);
+          if FRefineSmall >= 2 then
+            FRefineLeft := 0;
+        end
+        else
+          FRefineSmall := 0;
+        if FRefineLeft <= 0 then
+          FEncoder.SetBoost(False);
+      end
+      else if Length(Frame) >= FEncBudget div RefineArmDiv then
+      begin
+        FRefineLeft := RefineFrames;  // a squeezed frame: sharpen when still
+        FRefineSmall := 0;
+      end;
     except
       on E: Exception do
       begin

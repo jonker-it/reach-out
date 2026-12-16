@@ -26,6 +26,17 @@ themselves.
 Not released yet (next: Reach Out 1.3, relay 1.5)
 -------------------------------------------------
 Added
+- File > Exit Reach Out in the main window really quits Reach Out (also when
+  it was started with Windows and would otherwise hide in the tray; Exit in
+  the tray icon's menu does the same). When the Reach Support Agent service
+  runs, it asks whether to stop the service too (Windows asks for
+  administrator rights); in service mode the service is always stopped, or
+  it would start Reach Out again. It warns first when this PC is set to stay
+  reachable (service mode, unattended) or a session runs. Opening Reach Out
+  starts the stopped service again, and so does a Windows restart. The
+  service now lets signed-in users start it (not stop it), so that needs no
+  administrator; Reach.exe /servicestop and /servicestart do it as
+  administrator.
 - Gaming mode (free, Gaming button in the session bar): as little delay as
   possible for playing a game on the other PC. Starts at 60 frames a second
   and only goes up (to the other screen's refresh rate, at most 120) while the
@@ -214,6 +225,13 @@ Fixed
 - Reach Out sometimes showed a cut-off second "Options  Help" line just
   under the title bar: the window still had an old-style menu bar hidden
   behind the new title bar, which Windows drew now and then.
+- Text stayed blurred for a long time after scrolling: every moving frame has
+  to fit in the same bitrate, and once the screen stood still nothing more
+  was sent until something changed. Now the helped PC sends the still picture
+  a few more times (up to 10 frames, at double the bitrate) as soon as the
+  screen is still for 80 ms, so it is sharp again within about a third of a
+  second. Only after a frame that was really squeezed (not for a blinking
+  cursor), and not in gaming mode. Only the helped PC needs this version.
 
 Changed
 - The first TCP fallback port is now 8445 (was 8443): default list

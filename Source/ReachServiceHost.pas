@@ -13,6 +13,9 @@ unit ReachServiceHost;
     Reach.exe /uninstall   remove the service
     Reach.exe /service     run as the service (the SCM calls this)
     Reach.exe /agent        the broker itself (launched by the service)
+    Reach.exe /servicestop  stop the service (File > Exit, as administrator)
+    Reach.exe /servicestart start it again (as administrator, when a signed-in
+                            user may not start it yet)
   Screen and input data stay local between Reach.exe and this broker. }
 
 interface
@@ -34,6 +37,15 @@ function HandleServiceCommandLine: Boolean;
 
 /// True when the installed Local System support service is running.
 function ReachServiceRunning: Boolean;
+
+/// The support service is installed, set to start with Windows (not disabled
+/// or manual) and stopped: File > Exit stopped it, or someone else did.
+function ReachServiceStoppedButWanted: Boolean;
+
+/// Starts the installed support service as the signed-in user (allowed since
+/// the service gives interactive users the right to start it). AAccessDenied:
+/// the service still has the old rights, so only an administrator can.
+function StartReachServiceAsUser(out AAccessDenied: Boolean): Boolean;
 
 const
   /// Mutex Reach Out holds in its session while its window (or tray icon)
@@ -157,6 +169,47 @@ var
   GStatus: SERVICE_STATUS;
   GStopEvent: THandle;
 
+{ Who may start the service }
+
+const
+  // The Windows default rights for a service, plus SERVICE_START (RP) for
+  // interactive users: Reach Out, as the signed-in person, starts the service
+  // again after File > Exit stopped it. Stopping it still needs an
+  // administrator. Starting it only does what it does at every Windows start.
+  ServiceSddl = 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)' +
+    '(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPLOCRRC;;;IU)' +
+    '(A;;CCLCSWLOCRRC;;;SU)';
+  SddlRevision1 = 1;
+
+function ConvertStringSecurityDescriptorToSecurityDescriptorW(
+  StringSecurityDescriptor: LPCWSTR; StringSDRevision: DWORD;
+  var SecurityDescriptor: PSECURITY_DESCRIPTOR;
+  SecurityDescriptorSize: PULONG): BOOL; stdcall;
+  external advapi32 name 'ConvertStringSecurityDescriptorToSecurityDescriptorW';
+function SetServiceSecurity(hService: SC_HANDLE; dwSecurityInformation: DWORD;
+  lpSecurityDescriptor: PSECURITY_DESCRIPTOR): BOOL; stdcall;
+  external advapi32 name 'SetServiceObjectSecurity';
+
+/// Lets interactive users start the service (administrator only).
+procedure AllowUsersToStartService(ASvc: SC_HANDLE);
+var
+  SD: PSECURITY_DESCRIPTOR;
+begin
+  SD := nil;
+  if not ConvertStringSecurityDescriptorToSecurityDescriptorW(PChar(ServiceSddl),
+    SddlRevision1, SD, nil) then
+  begin
+    ServiceLog('Service rights: bad SDDL: ' + SysErrorMessage(GetLastError));
+    Exit;
+  end;
+  try
+    if not SetServiceSecurity(ASvc, DACL_SECURITY_INFORMATION, SD) then
+      ServiceLog('Service rights not changed: ' + SysErrorMessage(GetLastError));
+  finally
+    LocalFree(HLOCAL(SD));
+  end;
+end;
+
 { Install / uninstall }
 
 function InstallService: Boolean;
@@ -218,6 +271,7 @@ begin
       ChangeServiceConfig2(Svc, SERVICE_CONFIG_DESCRIPTION, @Desc);
       Result := True;
       ServiceLog('Service installed; account LocalSystem, automatic start');
+      AllowUsersToStartService(Svc);  // Reach Out starts it again after Exit
       AllowSoftwareSas;  // Ctrl+Alt+Del from the helper (ReachLogon)
     finally
       CloseServiceHandle(Svc);
@@ -256,6 +310,143 @@ begin
         ServiceLog('Service start requested')
       else
         ServiceLog('StartService failed: ' + SysErrorMessage(GetLastError));
+    finally
+      CloseServiceHandle(Svc);
+    end;
+  finally
+    CloseServiceHandle(SCM);
+  end;
+end;
+
+/// Gives an installed service the rights of ServiceSddl (an upgrade over an
+/// older install, or /servicestop and /servicestart).
+procedure SetUserStartRights;
+var
+  SCM, Svc: SC_HANDLE;
+begin
+  SCM := OpenSCManager(nil, nil, SC_MANAGER_CONNECT);
+  if SCM = 0 then
+    Exit;
+  try
+    Svc := OpenService(SCM, ReachServiceName, WRITE_DAC or READ_CONTROL);
+    if Svc = 0 then
+      Exit;
+    try
+      AllowUsersToStartService(Svc);
+    finally
+      CloseServiceHandle(Svc);
+    end;
+  finally
+    CloseServiceHandle(SCM);
+  end;
+end;
+
+/// Reach.exe /servicestop (as administrator, from File > Exit): stops the
+/// service and waits up to 15 s until it has. True when it is stopped.
+function StopServiceNow: Boolean;
+var
+  SCM, Svc: SC_HANDLE;
+  Status: SERVICE_STATUS;
+  Until_: UInt64;
+begin
+  Result := False;
+  SetUserStartRights;  // so Reach Out may start it again without admin
+  SCM := OpenSCManager(nil, nil, SC_MANAGER_CONNECT);
+  if SCM = 0 then
+    Exit;
+  try
+    Svc := OpenService(SCM, ReachServiceName, SERVICE_STOP or SERVICE_QUERY_STATUS);
+    if Svc = 0 then
+      Exit(GetLastError = ERROR_SERVICE_DOES_NOT_EXIST);
+    try
+      if not ControlService(Svc, SERVICE_CONTROL_STOP, Status) and
+        (GetLastError <> ERROR_SERVICE_NOT_ACTIVE) then
+      begin
+        ServiceLog('Stop requested by Reach Out failed: ' +
+          SysErrorMessage(GetLastError));
+        Exit;
+      end;
+      Until_ := GetTickCount64 + 15000;
+      repeat
+        if QueryServiceStatus(Svc, Status) and
+          (Status.dwCurrentState = SERVICE_STOPPED) then
+        begin
+          ServiceLog('Service stopped from Reach Out (File > Exit)');
+          Exit(True);
+        end;
+        Sleep(250);
+      until GetTickCount64 >= Until_;
+      ServiceLog('Service did not stop within 15 s (File > Exit)');
+    finally
+      CloseServiceHandle(Svc);
+    end;
+  finally
+    CloseServiceHandle(SCM);
+  end;
+end;
+
+function ReachServiceStoppedButWanted: Boolean;
+var
+  SCM, Svc: SC_HANDLE;
+  Status: SERVICE_STATUS;
+  Config: LPQUERY_SERVICE_CONFIG;
+  Need: DWORD;
+begin
+  Result := False;
+  SCM := OpenSCManager(nil, nil, SC_MANAGER_CONNECT);
+  if SCM = 0 then
+    Exit;
+  try
+    Svc := OpenService(SCM, ReachServiceName, SERVICE_QUERY_STATUS or
+      SERVICE_QUERY_CONFIG);
+    if Svc = 0 then
+      Exit;  // not installed
+    try
+      if not QueryServiceStatus(Svc, Status) or
+        (Status.dwCurrentState <> SERVICE_STOPPED) then
+        Exit;
+      Need := 0;
+      QueryServiceConfig(Svc, nil, 0, Need);
+      if Need = 0 then
+        Exit;
+      GetMem(Config, Need);
+      try
+        if QueryServiceConfig(Svc, Config, Need, Need) then
+          Result := Config^.dwStartType = SERVICE_AUTO_START;
+      finally
+        FreeMem(Config);
+      end;
+    finally
+      CloseServiceHandle(Svc);
+    end;
+  finally
+    CloseServiceHandle(SCM);
+  end;
+end;
+
+function StartReachServiceAsUser(out AAccessDenied: Boolean): Boolean;
+var
+  SCM, Svc: SC_HANDLE;
+  Args: LPCWSTR;
+begin
+  Result := False;
+  AAccessDenied := False;
+  SCM := OpenSCManager(nil, nil, SC_MANAGER_CONNECT);
+  if SCM = 0 then
+    Exit;
+  try
+    Svc := OpenService(SCM, ReachServiceName, SERVICE_START);
+    if Svc = 0 then
+    begin
+      AAccessDenied := GetLastError = ERROR_ACCESS_DENIED;
+      Exit;
+    end;
+    try
+      Args := nil;
+      Result := StartService(Svc, 0, Args) or
+        (GetLastError = ERROR_SERVICE_ALREADY_RUNNING);
+      if not Result then
+        AAccessDenied := GetLastError = ERROR_ACCESS_DENIED;
     finally
       CloseServiceHandle(Svc);
     end;
@@ -586,6 +777,19 @@ begin
   if FindCmdLineSwitch('install', True) then
   begin
     if not InstallService or not StartInstalledService then
+      ExitCode := 1
+    else
+      SetUserStartRights;  // also on an upgrade over an older install
+  end
+  else if FindCmdLineSwitch('servicestop', True) then
+  begin
+    if not StopServiceNow then
+      ExitCode := 1;
+  end
+  else if FindCmdLineSwitch('servicestart', True) then
+  begin
+    SetUserStartRights;
+    if not StartInstalledService then
       ExitCode := 1;
   end
   else if FindCmdLineSwitch('uninstall', True) then

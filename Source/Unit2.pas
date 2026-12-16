@@ -207,6 +207,8 @@ type
     procedure BtnToolsClick(Sender: TObject);
     procedure BtnHistoryClick(Sender: TObject);
     procedure MenuExitClick(Sender: TObject);
+    function StopServiceElevated: Boolean;
+    procedure StartServiceIfStopped;
     procedure MenuSettingsClick(Sender: TObject);
     procedure MenuLicenseClick(Sender: TObject);
     procedure MenuUpdatesClick(Sender: TObject);
@@ -682,8 +684,9 @@ begin
 
   // The Options and Help menus, opened from the title bar (ReachChrome); the
   // same items, shortcuts and handlers as the menu bar they replace
-  // (No Sessions menu any more: session history has its own button, helping
-  // another PC is on the main window and Exit is in the tray icon's menu)
+  // (No Sessions menu any more: session history has its own button and
+  // helping another PC is on the main window.) File > Exit really quits, also
+  // in the tray, and can stop the support service too (MenuExitClick).
   FMainMenu := TMainMenu.Create(Self);
   // TCustomForm.Notification makes a TMainMenu that the form owns its Menu
   // as soon as it is created (outside loading). That gave the window a real,
@@ -691,6 +694,14 @@ begin
   // and then (a clipped second "Options  Help" line). The title bar shows
   // these menus; the form must have none.
   Menu := nil;
+  TopItem := TMenuItem.Create(FMainMenu);
+  TopItem.Caption := '&File';
+  FMainMenu.Items.Add(TopItem);
+  SubItem := TMenuItem.Create(FMainMenu);
+  SubItem.Caption := 'E&xit Reach Out';
+  SubItem.Hint := 'Quit Reach Out completely (not just to the tray)';
+  SubItem.OnClick := MenuExitClick;
+  TopItem.Add(SubItem);
   TopItem := TMenuItem.Create(FMainMenu);
   TopItem.Caption := '&Options';
   FMainMenu.Items.Add(TopItem);
@@ -773,6 +784,9 @@ begin
   end;
   // Show the Local System broker state before the first UI timer tick.
   UpdateServiceReady;
+  // File > Exit may have stopped the support service: opening Reach Out
+  // starts it again
+  StartServiceIfStopped;
   LayoutHome;  // the admin button's width follows its caption
   SetSession(clrGrey, 'No active session',
     'Sessions are encrypted end to end with AES-256', '--- ---');
@@ -1609,9 +1623,134 @@ begin
 end;
 
 procedure TForm2.MenuExitClick(Sender: TObject);
+var
+  Busy, StopService: Boolean;
+  Msg, Away: string;
+  Answer: Integer;
 begin
+  // File > Exit (and Exit in the tray icon's menu): really quit, not hide to
+  // the tray. In service mode the support service starts Reach Out again
+  // within 15 s, so then the service is stopped too (Windows asks for
+  // administrator rights). Opening Reach Out starts it again
+  // (StartServiceIfStopped); so does a Windows restart.
+  Busy := ((FClient <> nil) and (FClient.State in [rsPunching, rsConnected])) or
+    (FSession <> nil) or ((FLinks <> nil) and (FLinks.Count > 0));
+  Away := '';
+  if ServiceModeOn or FUnattended then
+    Away := sLineBreak + sLineBreak + 'This PC is set up to stay reachable ' +
+      IfThen(ServiceModeOn, '(service mode)', '(unattended access)') +
+      '. After this, helpers cannot reach it until Reach Out is opened again.';
+  if Busy then
+    Away := Away + sLineBreak + sLineBreak + 'The help session that runs now ends.';
+  StopService := False;
+  if ReachServiceRunning then
+  begin
+    if ServiceModeOn then
+    begin
+      Msg := 'Quit Reach Out?' + sLineBreak + sLineBreak + 'The Reach Support ' +
+        'Agent service keeps Reach Out running here, so it is stopped too. ' +
+        'Windows asks for administrator rights.' + Away;
+      if ReachMessageDlg(Msg, mtConfirmation, [mbYes, mbCancel], 0, mbCancel) <> mrYes then
+        Exit;
+      StopService := True;
+    end
+    else
+    begin
+      Msg := 'Quit Reach Out?' + sLineBreak + sLineBreak + 'Also stop the ' +
+        'Reach Support Agent service (Windows asks for administrator rights)?' +
+        sLineBreak + sLineBreak + 'Yes: quit and stop the service' + sLineBreak +
+        'No: only quit Reach Out' + Away;
+      Answer := ReachMessageDlg(Msg, mtConfirmation, [mbYes, mbNo, mbCancel], 0,
+        mbNo);
+      if Answer = mrCancel then
+        Exit;
+      StopService := Answer = mrYes;
+    end;
+  end
+  else if Busy or (Away <> '') then
+  begin
+    if ReachMessageDlg('Quit Reach Out?' + Away, mtConfirmation, [mbYes, mbCancel],
+      0, mbCancel) <> mrYes then
+      Exit;
+  end;
+  if StopService then
+  begin
+    ClientLog(nil, 'File > Exit: stopping the support service');
+    if not StopServiceElevated then
+    begin
+      ClientLog(nil, 'File > Exit: the support service was not stopped');
+      if ServiceModeOn then
+      begin
+        ReachMessageDlg('The Reach Support Agent service was not stopped, so it ' +
+          'would start Reach Out again in a moment. Reach Out keeps running.',
+          mtWarning, [mbOK], 0);
+        Exit;
+      end;
+      if ReachMessageDlg('The Reach Support Agent service was not stopped. Quit ' +
+        'Reach Out anyway?', mtWarning, [mbYes, mbNo], 0) <> mrYes then
+        Exit;
+    end;
+  end;
+  ClientLog(nil, 'File > Exit: quitting');
   FReallyExit := True;
   Close;
+end;
+
+function TForm2.StopServiceElevated: Boolean;
+var
+  Info: TShellExecuteInfo;
+  Code: DWORD;
+begin
+  // "Reach.exe /servicestop" as administrator (ReachServiceHost); True when
+  // the service has stopped. Cancelled UAC prompt: False.
+  FillChar(Info, SizeOf(Info), 0);
+  Info.cbSize := SizeOf(Info);
+  Info.fMask := SEE_MASK_NOCLOSEPROCESS;
+  Info.Wnd := Handle;
+  Info.lpVerb := 'runas';
+  Info.lpFile := PChar(ParamStr(0));
+  Info.lpParameters := '/servicestop';
+  Info.nShow := SW_HIDE;
+  Result := ShellExecuteEx(@Info) and (Info.hProcess <> 0);
+  if not Result then
+    Exit;
+  Screen.Cursor := crHourGlass;
+  try
+    WaitForSingleObject(Info.hProcess, 20000);
+    Code := 1;
+    GetExitCodeProcess(Info.hProcess, Code);
+    Result := (Code = 0) and not ReachServiceRunning;
+  finally
+    Screen.Cursor := crDefault;
+    CloseHandle(Info.hProcess);
+  end;
+end;
+
+procedure TForm2.StartServiceIfStopped;
+var
+  Denied: Boolean;
+begin
+  // Opening Reach Out starts the support service again when it is installed,
+  // set to start with Windows and stopped (File > Exit). Not for the copy the
+  // service itself starts (service mode): the service runs then.
+  if FindCmdLineSwitch('servicemode', True) or not ReachServiceStoppedButWanted then
+    Exit;
+  if StartReachServiceAsUser(Denied) then
+  begin
+    ClientLog(nil, 'Support service was stopped; started it again');
+    Exit;
+  end;
+  // An older install does not let users start the service yet: ask Windows
+  // once for administrator rights (also fixes those rights). Not at the
+  // Windows sign-in (/tray): Windows starts the service by itself there.
+  if Denied and not FindCmdLineSwitch('tray', True) then
+  begin
+    ClientLog(nil, 'Support service was stopped; starting it as administrator');
+    ShellExecute(0, 'runas', PChar(ParamStr(0)), '/servicestart', nil, SW_HIDE);
+  end
+  else
+    ClientLog(nil, 'Support service was stopped and could not be started: ' +
+      SysErrorMessage(GetLastError));
 end;
 
 procedure TForm2.SaveLicenseSetting(const AName, AValue: string);
@@ -1959,8 +2098,10 @@ end;
 
 procedure TForm2.TrayExit(Sender: TObject);
 begin
-  FReallyExit := True;
-  Close;
+  // Same as File > Exit (asks about the service and service mode first)
+  if not Visible then
+    TrayOpen(nil);
+  MenuExitClick(Sender);
 end;
 
 procedure TForm2.FormCloseQueryTray(Sender: TObject; var CanClose: Boolean);

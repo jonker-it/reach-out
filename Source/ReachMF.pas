@@ -50,6 +50,10 @@ type
     /// one output per input; drain synchronously if the MFT is async). AForceKey
     /// forces an IDR frame (the receiver lost sync or just joined).
     function Encode(ABgra: PByte; AStride: Integer; AForceKey: Boolean): TBytes;
+    /// True while the same still picture is encoded again to sharpen it (after
+    /// scrolling or other movement): the encoder may then use a few times its
+    /// normal bitrate. Best effort; False goes back to the normal rate.
+    procedure SetBoost(AOn: Boolean);
     /// True when a hardware encoder is in use.
     function IsHardware: Boolean;
     /// e.g. 'Intel Quick Sync H.264 Encoder MFT' or 'Microsoft H264 Encoder (software)'
@@ -1076,6 +1080,7 @@ type
     FOutFlags, FOutSize, FOutAlign: DWORD;
     FOutBuffer: IMFMediaBuffer;  // reused when we provide the output samples
     FRateMode: Integer;       // rate control mode in use, -1 = not chosen yet
+    FBoost: Boolean;          // sharpening a still picture: more bits a second
     FNeedInput: Integer;      // async: inputs the MFT has asked for
     FFrame: Int64;            // pictures given to Encode (sample times)
     FSent: Integer;           // pictures the current MFT has accepted
@@ -1113,7 +1118,14 @@ type
       AFavourSpeed: Boolean);
     destructor Destroy; override;
     function Encode(ABgra: PByte; AStride: Integer; AForceKey: Boolean): TBytes;
+    procedure SetBoost(AOn: Boolean);
   end;
+
+const
+  /// While a still picture is sharpened, the encoder may use this many times
+  /// its normal bitrate (nothing moves then, so a bigger frame costs no
+  /// smoothness)
+  BoostFactor = 2;
 
 constructor TEncoderCore.Create(AWidth, AHeight, AFps, ABitrateKbps: Integer;
   AFavourSpeed: Boolean);
@@ -1322,6 +1334,8 @@ begin
   if FCodec = nil then
     Exit;
   Bits := UInt32(FKbps * 1000);
+  if FBoost then
+    Bits := Bits * BoostFactor;
   CodecSetBool(FCodec, CODECAPI_AVLowLatencyMode, True);
   // Software (the processor does the work): favour speed, so a frame is ready
   // within the frame time and the picture stays fluid (0 fastest, 100 best)
@@ -1822,6 +1836,30 @@ begin
       FKeyPending := True;
       Result := EncodeFrame(ABgra, AStride);
     end;
+  end;
+end;
+
+procedure TEncoderCore.SetBoost(AOn: Boolean);
+var
+  Bits: UInt32;
+begin
+  // Best effort: the Microsoft encoder and the graphics-card encoders take a
+  // new bitrate while running; one that refuses simply keeps its own, and the
+  // repeated pictures still sharpen the screen, only more slowly
+  if AOn = FBoost then
+    Exit;
+  FBoost := AOn;
+  if FCodec = nil then
+    Exit;
+  Bits := UInt32(FKbps * 1000);
+  if FBoost then
+    Bits := Bits * BoostFactor;
+  try
+    CodecSetUInt(FCodec, CODECAPI_AVEncCommonMeanBitRate, Bits);
+    if FRateMode = eAVEncCommonRateControlMode_LowDelayVBR then
+      CodecSetUInt(FCodec, CODECAPI_AVEncCommonMaxBitRate, Bits);
+  except
+    // never let this stop the picture
   end;
 end;
 
@@ -2364,6 +2402,11 @@ end;
 function TH264Encoder.Encode(ABgra: PByte; AStride: Integer; AForceKey: Boolean): TBytes;
 begin
   Result := TEncoderCore(FCore).Encode(ABgra, AStride, AForceKey);
+end;
+
+procedure TH264Encoder.SetBoost(AOn: Boolean);
+begin
+  TEncoderCore(FCore).SetBoost(AOn);
 end;
 
 function TH264Encoder.IsHardware: Boolean;
