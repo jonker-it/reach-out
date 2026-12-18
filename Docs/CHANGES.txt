@@ -26,6 +26,15 @@ themselves.
 Not released yet (next: Reach Out 1.3, relay 1.5)
 -------------------------------------------------
 Added
+- More direct links (fewer sessions through the server), like the big
+  remote support tools: Reach Out opens its port on the router by itself
+  when the router allows it (UPnP or NAT-PMP), learns what kind of NAT its
+  network has, and guesses the ports of a partner behind a symmetric NAT
+  (4G/5G, company networks). A session that had to start through the
+  server keeps looking for a direct path and moves over as soon as one
+  answers; the session bar then says "direct". If that path goes quiet
+  it falls back to the server. Both PCs need this version and the new
+  relay.
 - File > Exit Reach Out in the main window really quits Reach Out (also when
   it was started with Windows and would otherwise hide in the tray; Exit in
   the tray icon's menu does the same). When the Reach Support Agent service

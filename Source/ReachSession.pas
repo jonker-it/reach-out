@@ -171,6 +171,7 @@ type
     procedure RestoreWallpaper;
     procedure Send(const AData: TIdBytes);
     procedure ClientData(Sender: TObject; const AData: TIdBytes);
+    procedure ClientPathChanged(Sender: TObject);
     procedure HostData(const AData: TIdBytes);
     procedure HostReplay(const AEvent: TInputEvent);
     procedure ViewerData(const AData: TIdBytes);
@@ -577,6 +578,7 @@ begin
   FUnattended := AUnattended;
   FGuard := TSessionGuard.Create;
   FClient.OnData := ClientData;
+  FClient.OnPathChanged := ClientPathChanged;
   // Windows timers normally tick in ~16 ms steps, so a 10 ms send timer really
   // ran every 16 ms and a 5 ms receive timer the same. 1 ms steps for the length
   // of the session make every loop run at its real speed: a smoother picture.
@@ -704,6 +706,7 @@ begin
   FRestartTimer.Free;
   FLeaveTimer.Free;
   FClient.OnData := nil;
+  FClient.OnPathChanged := nil;
   FChanTimer.Free;
   FConsentTimer.Free;
   FEarly.Free;
@@ -913,6 +916,14 @@ begin
   if RdpSessionDisconnected then
     P[3] := 2;
   Send(P);
+end;
+
+procedure TReachSession.ClientPathChanged(Sender: TObject);
+begin
+  // Relay -> direct (or back) during the session: "direct" / "through the
+  // server" on the session bar; the message pacing follows in ChanTimer
+  if FIsViewer then
+    ViewerInfo(FInfoMode);
 end;
 
 procedure TReachSession.ClientData(Sender: TObject; const AData: TIdBytes);

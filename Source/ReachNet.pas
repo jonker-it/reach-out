@@ -42,6 +42,9 @@ var
   GRelayWsUrl: string;
   /// How the last link to another PC went (for Help > Test the connection).
   GLastLinkInfo: string;
+  /// Open this PC's Reach Out port on the router with UPnP / NAT-PMP (when
+  /// the router allows it). Set before the client starts.
+  GPortMapping: Boolean = True;
 
 type
   TReachState = (rsOffline, rsRegistered, rsPunching, rsConnected);
@@ -154,6 +157,30 @@ type
     FStunTid: TBytes;        // transaction ID of the requests sent last
     FStunNext: UInt64;       // when to ask again
     FPublicAddr: string;     // "a.b.c.d:port", '' = not known
+    FStunRoundIPs: TArray<string>;  // the STUN servers asked in this round
+    FStunSeen: array[0..1] of string;  // what each of them answered
+    FNatInfo: string;        // 'E' easy, 'S<step>:<port>' symmetric, 'R' random, '' unknown
+    // UPnP / NAT-PMP: a port opened on this network's router (PortMapper)
+    FMapRef: IInterface;     // TPortMapState shared with the mapper thread
+    FMapState: TObject;
+    FOpenAddr: string;       // "a.b.c.d:port" open from anywhere, '' = none
+    // The partner's NAT and open port (PEER field 10) and port prediction
+    FPartnerNat: Char;       // 'E', 'S', 'R' or '-'
+    FPartnerStep: Integer;
+    FPartnerBase: Word;      // its port as STUN saw it last
+    FPartnerIP: string;
+    FPartnerPort: Word;      // its port as the relay sees it
+    FPartnerOpen: string;    // "ip:port" it opened on its router, '' = none
+    FPredict: Boolean;       // spray predicted ports (the partner is symmetric)
+    FPredictK: Integer;
+    // From the relay to direct during a session
+    FWasRelay: Boolean;      // the session started through the relay
+    FUpNonce: string;        // our PATHPROBE challenge
+    FUpTries: Integer;
+    FUpNext: UInt64;
+    FUpCand: TReachAddr;     // an address the partner sent PATHPROBE from
+    FLastDirectRx: UInt64;
+    FOnPathChanged: TNotifyEvent;
     // Free version: a session between two free licenses ends at FLimitEnd
     FLimitEnd: UInt64;       // 0 = no time limit (relay message LIMIT <seconds>)
     FServerFull: Boolean;    // ERR PC_LIMIT: the free server let this PC not in (told once)
@@ -182,7 +209,15 @@ type
     procedure Tick(Sender: TObject);
     procedure PunchTimer(Sender: TObject);
     procedure StunTick;
-    function HandleStun(const AData: TBytes): Boolean;
+    function HandleStun(const AData: TBytes; const AIP: string): Boolean;
+    procedure MapTick;
+    function HelloExtra: string;
+    procedure ParsePartnerExtra(const AText: string);
+    function NextPredictedPort: Integer;
+    procedure PredictBatch(ACount: Integer; const AText: string);
+    function CanUpgrade: Boolean;
+    procedure UpgradeTick;
+    procedure SwitchDirect(const AIP: string; APort: Word);
     procedure PingTimer(Sender: TObject);
     procedure SendRaw(const AIP: string; APort: Word; const AData: TBytes);
     procedure SendRelay(const AText: string);
@@ -315,6 +350,8 @@ type
     property OnLog: TReachTextEvent read FOnLog write FOnLog;
     /// Binary packets from the partner (screen sharing, see ReachFrames).
     property OnData: TReachDataEvent read FOnData write FOnData;
+    /// The session moved from the relay to a direct link, or back.
+    property OnPathChanged: TNotifyEvent read FOnPathChanged write FOnPathChanged;
     /// The relay key was seen for the first time; save it (hex) in Reach.ini.
     property OnRelayKeyPinned: TReachTextEvent read FOnRelayKeyPinned write FOnRelayKeyPinned;
     property OnRelayTest: TReachTestEvent read FOnRelayTest write FOnRelayTest;
@@ -366,7 +403,7 @@ implementation
 
 uses
   Winapi.Windows, System.Math, System.StrUtils, System.Win.Registry, System.IniFiles,
-  IdStackConsts, IdTCPClient, IdIOHandler;
+  IdStackConsts, IdTCPClient, IdIOHandler, IdUDPClient, IdHTTP;
 
 const
   TickMs = 1000;
@@ -393,8 +430,51 @@ const
     'stun.cloudflare.com:3478');
   StunRefreshMs = 5 * 60 * 1000;  // ask again this often (the address may change)
   StunRetryMs = 30 * 1000;        // no answer yet: ask again after this
+  PredictPerTick = 40;      // predicted ports tried per punch tick (200 ms)
+  PredictMaxSteps = 1500;   // how far ahead of the partner's last port to guess
+  UpgradeMaxTries = 150;    // relay -> direct attempts: 1 s, then 5 s, then 30 s
+  DirectQuietMs = 10000;    // direct path silent this long: back to the relay
+  MapLeaseSec = 3600;       // UPnP / NAT-PMP lease, renewed every half lease
 
 type
+  /// What the port mapper thread found; shared (reference counted) with the
+  /// client, so either may go first.
+  TPortMapState = class(TInterfacedObject)
+  public
+    Lock: TCriticalSection;
+    Wake: TEvent;
+    Stop: Boolean;
+    ExtAddr: string;   // "a.b.c.d:port" mapped on the router, '' = none
+    Note: string;      // what happened, for the log ('' = nothing new)
+    constructor Create;
+    destructor Destroy; override;
+  end;
+
+  /// Opens this PC's Reach Out UDP port on the router with UPnP IGD, or with
+  /// NAT-PMP when there is no UPnP, renews it and removes it again when the
+  /// client goes away. A partner behind a symmetric NAT can then reach this PC
+  /// from any port it gets.
+  TPortMapper = class(TThread)
+  private
+    FRef: IInterface;
+    FState: TPortMapState;
+    FLocalIP: string;
+    FPort: Word;
+    FControlUrl, FService: string;  // UPnP
+    FGateway: string;               // NAT-PMP
+    FExtPort: Word;
+    procedure Note(const AText: string);
+    function Soap(const AAction, AArgs: string; out AResponse: string): Boolean;
+    function UpnpDiscover: Boolean;
+    function UpnpMap: Boolean;
+    procedure UpnpUnmap;
+    function PmpMap(ALifetime: Cardinal): Boolean;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(const ARef: IInterface; const ALocalIP: string; APort: Word);
+  end;
+
   /// STUN server names looked up on a thread, so the window never waits for DNS
   TStunLookup = class(TInterfacedObject)
   public
@@ -1089,6 +1169,12 @@ begin
   if FTcp <> nil then
     Sleep(50);  // a moment for the TCP link to send that BYE
   StopTcp;  // before the receive queue it writes into is freed
+  // The port mapper removes its router mapping and ends by itself
+  if FMapState <> nil then
+  begin
+    TPortMapState(FMapState).Stop := True;
+    TPortMapState(FMapState).Wake.SetEvent;
+  end;
   FUDP.Active := False;  // stop the socket thread before freeing the queue
   FUDP.Free;
   FTimer.Free;
@@ -1551,6 +1637,7 @@ begin
   if FRelayIP = '' then
     Exit;
   StunTick;
+  MapTick;
   // On a backup server: back to the first one once it answers again, when
   // no session is running
   if FHostIndex > 0 then
@@ -1665,9 +1752,11 @@ begin
   // The relay passes our partner-link public key on to whoever connects to us
   // Field 8 (2026-12-18): our public address as STUN sees it, '-' = unknown;
   // an older relay ignores it
-  SendRelay(Format('HELLO %s %s %d %s %s %d %s', [FMyID, FLocalIP, LocalPort,
+  // Field 9 (2026-12-18): "nat=<E|S<step>:<port>|R>;open=<ip:port>" or '-':
+  // this PC's NAT and a port opened on the router; the relay passes it on
+  SendRelay(Format('HELLO %s %s %d %s %s %d %s %s', [FMyID, FLocalIP, LocalPort,
     BytesToHex(FPeerKey.PublicKey), FRelayIP, Ord(FUnattended),
-    IfThen(FPublicAddr = '', '-', FPublicAddr)]));
+    IfThen(FPublicAddr = '', '-', FPublicAddr), HelloExtra]));
   // Sign-in screen support (ReachLogon): never lets the HELLO fail
   if Assigned(GHelloHook) then
     try
@@ -2202,6 +2291,20 @@ begin
     FPartnerRelay := AParts[8][1];
   FPeerViaRelay := False;
   FRelaySpeedKbit := 0;  // RELAYSPEED follows PEER when it applies
+  // 2026-12-18, PEER field 10: the partner's NAT and a port open on its router
+  FPartnerIP := Pub.IP;
+  FPartnerPort := Pub.Port;
+  FPartnerNat := '-';
+  FPartnerStep := 0;
+  FPartnerBase := 0;
+  FPartnerOpen := '';
+  FPredict := False;
+  FPredictK := 0;
+  FWasRelay := False;
+  FUpNonce := '';
+  FUpCand.IP := '';
+  if Length(AParts) >= 10 then
+    ParsePartnerExtra(AParts[9]);
   FRelayPunch := (FPartnerRelay <> '-') and ((FPartnerRelay = 'T') or (FTcp <> nil));
   if FRelayPunch then
   begin
@@ -2212,6 +2315,27 @@ begin
   else
     Log(Format('Partner %s is at %s:%d (LAN %s:%d), punching...',
       [FormatReachID(FPartnerID), Pub.IP, Pub.Port, Loc.IP, Loc.Port]));
+  if not FRelayPunch then
+  begin
+    // A port the partner opened on its router (UPnP / NAT-PMP): try it too
+    if FPartnerOpen <> '' then
+    begin
+      Loc.IP := Copy(FPartnerOpen, 1, Pos(':', FPartnerOpen) - 1);
+      Loc.Port := StrToIntDef(Copy(FPartnerOpen, Pos(':', FPartnerOpen) + 1, 6), 0);
+      if (Loc.Port > 0) and ((Loc.IP <> Pub.IP) or (Loc.Port <> Pub.Port)) then
+        FCandidates := FCandidates + [Loc];
+    end;
+    // The partner's NAT gives every destination a new port: guess the one it
+    // uses for us (not when ours does the same: then only the relay helps)
+    FPredict := CharInSet(FPartnerNat, ['S', 'R']) and
+      not ((FNatInfo <> '') and CharInSet(FNatInfo[1], ['S', 'R']));
+    if FPartnerNat <> '-' then
+      Log(Format('Partner NAT: %s%s%s', [IfThen(FPartnerNat = 'E', 'easy',
+        IfThen(FPartnerNat = 'R', 'symmetric, random ports',
+        'symmetric, steps of ' + IntToStr(FPartnerStep))),
+        IfThen(FPartnerOpen <> '', ', open port ' + FPartnerOpen, ''),
+        IfThen(FPredict, '; guessing its ports', '')]));
+  end;
   FLimitEnd := 0;  // a new partner: its own LIMIT follows PEER
   FState := rsPunching;
   FPunchTries := 0;
@@ -2224,6 +2348,12 @@ procedure TReachClient.PunchTimer(Sender: TObject);
 var
   Addr: TReachAddr;
 begin
+  // In a session through the relay: look for a direct path now and then
+  if FState = rsConnected then
+  begin
+    UpgradeTick;
+    Exit;
+  end;
   Inc(FPunchTries);
   if FPunchTries > PunchMaxTries then
   begin
@@ -2243,6 +2373,9 @@ begin
   end;
   for Addr in FCandidates do
     SendPeerTo(Addr.IP, Addr.Port, 'PUNCH ' + FMyID);
+  // A symmetric partner: also the ports it probably uses for us
+  if FPredict then
+    PredictBatch(PredictPerTick, 'PUNCH ' + FMyID);
   // No direct answer after a few seconds (symmetric NAT, phone hotspots,
   // company networks): try through the server as well; the first path that
   // answers is used, so a direct one still wins when it comes through first
@@ -2250,6 +2383,439 @@ begin
     FRelayPunch := True;
   if FRelayPunch then
     SendPeerTo('', 0, 'PUNCH ' + FMyID);
+end;
+
+{ TPortMapState }
+
+constructor TPortMapState.Create;
+begin
+  inherited Create;
+  Lock := TCriticalSection.Create;
+  Wake := TEvent.Create(nil, False, False, '');
+end;
+
+destructor TPortMapState.Destroy;
+begin
+  Wake.Free;
+  Lock.Free;
+  inherited;
+end;
+
+{ TPortMapper }
+
+type
+  TMibIpForwardRow = record
+    dwForwardDest, dwForwardMask, dwForwardPolicy, dwForwardNextHop,
+    dwForwardIfIndex, dwForwardType, dwForwardProto, dwForwardAge,
+    dwForwardNextHopAS, dwForwardMetric1, dwForwardMetric2, dwForwardMetric3,
+    dwForwardMetric4, dwForwardMetric5: DWORD;
+  end;
+
+function GetBestRoute(dwDestAddr, dwSourceAddr: DWORD;
+  var pBestRoute: TMibIpForwardRow): DWORD; stdcall; external 'iphlpapi.dll';
+
+function IsPrivateIP(const AIP: string): Boolean;
+var
+  P: TArray<string>;
+  A, B: Integer;
+begin
+  P := AIP.Split(['.']);
+  Result := True;
+  if Length(P) <> 4 then
+    Exit;
+  A := StrToIntDef(P[0], -1);
+  B := StrToIntDef(P[1], -1);
+  Result := (A <= 0) or (A = 10) or (A = 127) or ((A = 172) and (B >= 16) and (B <= 31)) or
+    ((A = 192) and (B = 168)) or ((A = 169) and (B = 254)) or
+    ((A = 100) and (B >= 64) and (B <= 127)) or (A >= 224);
+end;
+
+/// The text between <ATag> and </ATag> after position AFrom ('' = none).
+function XmlValue(const AXml, ATag: string; AFrom: Integer = 1): string;
+var
+  I, J: Integer;
+begin
+  Result := '';
+  I := PosEx('<' + ATag + '>', AXml, AFrom);
+  if I = 0 then
+    Exit;
+  Inc(I, Length(ATag) + 2);
+  J := PosEx('</' + ATag + '>', AXml, I);
+  if J > I then
+    Result := Trim(Copy(AXml, I, J - I));
+end;
+
+constructor TPortMapper.Create(const ARef: IInterface; const ALocalIP: string;
+  APort: Word);
+begin
+  inherited Create(True);
+  FreeOnTerminate := True;
+  FRef := ARef;
+  FState := TPortMapState(ARef as TObject);
+  FLocalIP := ALocalIP;
+  FPort := APort;
+  Start;
+end;
+
+procedure TPortMapper.Note(const AText: string);
+begin
+  FState.Lock.Enter;
+  try
+    if FState.Note = '' then
+      FState.Note := AText
+    else
+      FState.Note := FState.Note + '; ' + AText;
+  finally
+    FState.Lock.Leave;
+  end;
+end;
+
+function TPortMapper.Soap(const AAction, AArgs: string; out AResponse: string): Boolean;
+var
+  Http: TIdHTTP;
+  Body: TStringStream;
+begin
+  Result := False;
+  AResponse := '';
+  Http := TIdHTTP.Create(nil);
+  Body := TStringStream.Create('<?xml version="1.0"?>' +
+    '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" ' +
+    's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>' +
+    '<u:' + AAction + ' xmlns:u="' + FService + '">' + AArgs + '</u:' + AAction +
+    '></s:Body></s:Envelope>', TEncoding.UTF8);
+  try
+    Http.ConnectTimeout := 3000;
+    Http.ReadTimeout := 5000;
+    Http.Request.ContentType := 'text/xml';
+    Http.Request.CharSet := 'utf-8';
+    Http.Request.CustomHeaders.AddValue('SOAPAction', '"' + FService + '#' + AAction + '"');
+    try
+      AResponse := Http.Post(FControlUrl, Body);
+      Result := True;
+    except
+      on E: EIdHTTPProtocolException do
+        AResponse := E.ErrorMessage;  // the router's UPnP error (e.g. 718, 725)
+      on E: Exception do
+        AResponse := E.Message;
+    end;
+  finally
+    Body.Free;
+    Http.Free;
+  end;
+end;
+
+function TPortMapper.UpnpDiscover: Boolean;
+const
+  Targets: array[0..2] of string = ('WANIPConnection:2', 'WANIPConnection:1',
+    'WANPPPConnection:1');
+var
+  Udp: TIdUDPClient;
+  Http: TIdHTTP;
+  Buf: TIdBytes;
+  N, I, J: Integer;
+  PeerIP, Text, Line, Loc, Xml, Base, Ctrl, Svc: string;
+  PeerPort: Word;
+  Locations: TStringList;
+  Deadline: UInt64;
+begin
+  Result := False;
+  Locations := TStringList.Create;
+  Udp := TIdUDPClient.Create(nil);
+  try
+    Locations.Duplicates := dupIgnore;
+    Locations.Sorted := True;
+    // SSDP: ask every Internet gateway on this network where it describes itself
+    try
+      Udp.IPVersion := Id_IPv4;
+      Udp.BoundIP := FLocalIP;
+      Text := 'M-SEARCH * HTTP/1.1'#13#10'HOST: 239.255.255.250:1900'#13#10 +
+        'MAN: "ssdp:discover"'#13#10'MX: 2'#13#10 +
+        'ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1'#13#10#13#10;
+      Udp.SendBuffer('239.255.255.250', 1900, TIdBytes(TEncoding.ASCII.GetBytes(Text)));
+      Deadline := TThread.GetTickCount64 + 3000;
+      while (TThread.GetTickCount64 < Deadline) and not FState.Stop do
+      begin
+        SetLength(Buf, 2048);
+        N := Udp.ReceiveBuffer(Buf, PeerIP, PeerPort, 500);
+        if N <= 0 then
+          Continue;
+        Text := TEncoding.ASCII.GetString(TBytes(Buf), 0, N);
+        for Line in Text.Split([#10]) do
+          if StartsText('LOCATION:', Trim(Line)) then
+            Locations.Add(Trim(Copy(Trim(Line), 10, MaxInt)));
+      end;
+    except
+      on E: Exception do
+      begin
+        Note('UPnP search failed: ' + E.Message);
+        Exit;
+      end;
+    end;
+    // The first description with a WAN connection service
+    for Loc in Locations do
+    begin
+      Http := TIdHTTP.Create(nil);
+      try
+        Http.ConnectTimeout := 3000;
+        Http.ReadTimeout := 5000;
+        try
+          Xml := Http.Get(Loc);
+        except
+          Continue;
+        end;
+      finally
+        Http.Free;
+      end;
+      for Svc in Targets do
+      begin
+        I := Pos('urn:schemas-upnp-org:service:' + Svc, Xml);
+        if I = 0 then
+          Continue;
+        Ctrl := XmlValue(Xml, 'controlURL', I);
+        if Ctrl = '' then
+          Continue;
+        if not StartsText('http', Ctrl) then
+        begin
+          Base := XmlValue(Xml, 'URLBase');
+          if Base = '' then
+          begin
+            // scheme://host:port of the description's own address
+            J := PosEx('/', Loc, Pos('//', Loc) + 2);
+            if J = 0 then
+              Base := Loc
+            else
+              Base := Copy(Loc, 1, J - 1);
+          end;
+          if (Base <> '') and (Base[Length(Base)] = '/') then
+            Delete(Base, Length(Base), 1);
+          if (Ctrl <> '') and (Ctrl[1] <> '/') then
+            Ctrl := '/' + Ctrl;
+          Ctrl := Base + Ctrl;
+        end;
+        FControlUrl := Ctrl;
+        FService := 'urn:schemas-upnp-org:service:' + Svc;
+        Exit(True);
+      end;
+    end;
+  finally
+    Udp.Free;
+    Locations.Free;
+  end;
+end;
+
+function TPortMapper.UpnpMap: Boolean;
+var
+  Resp, ExtIP: string;
+  Ext: Word;
+  Try_, Lease: Integer;
+begin
+  Result := False;
+  if FControlUrl = '' then
+    Exit;
+  if FExtPort <> 0 then
+    Ext := FExtPort
+  else
+    Ext := FPort;
+  Lease := MapLeaseSec;
+  for Try_ := 1 to 4 do
+  begin
+    if Soap('AddPortMapping', Format('<NewRemoteHost></NewRemoteHost>' +
+      '<NewExternalPort>%d</NewExternalPort><NewProtocol>UDP</NewProtocol>' +
+      '<NewInternalPort>%d</NewInternalPort><NewInternalClient>%s</NewInternalClient>' +
+      '<NewEnabled>1</NewEnabled><NewPortMappingDescription>Reach Out</NewPortMappingDescription>' +
+      '<NewLeaseDuration>%d</NewLeaseDuration>', [Ext, FPort, FLocalIP, Lease]), Resp) then
+    begin
+      Result := True;
+      Break;
+    end;
+    if ContainsText(Resp, '725') then
+      Lease := 0  // OnlyPermanentLeasesSupported
+    else if ContainsText(Resp, '718') or ContainsText(Resp, 'Conflict') then
+      Ext := 20000 + Random(40000)  // the port is taken: another one
+    else
+    begin
+      Note('UPnP refused the port (' + Trim(Copy(Resp, 1, 80)) + '). On a FRITZ!Box: ' +
+        'allow "changes to security settings via UPnP" for this PC');
+      Exit;
+    end;
+  end;
+  if not Result then
+    Exit;
+  FExtPort := Ext;
+  ExtIP := '';
+  if Soap('GetExternalIPAddress', '', Resp) then
+    ExtIP := XmlValue(Resp, 'NewExternalIPAddress');
+  if (ExtIP = '') or IsPrivateIP(ExtIP) then
+  begin
+    // Another router (or the provider) sits in front: the port is open only
+    // up to there, which does not help a PC outside
+    Note(Format('UPnP opened UDP %d, but the router''s own address is %s (a second ' +
+      'router or the provider in front), so it does not help', [Ext,
+      IfThen(ExtIP = '', 'unknown', ExtIP)]));
+    UpnpUnmap;
+    Exit(False);
+  end;
+  FState.Lock.Enter;
+  try
+    if FState.ExtAddr <> Format('%s:%d', [ExtIP, Ext]) then
+      FState.Note := Format('UPnP opened UDP port %d for Reach Out (%s:%d)',
+        [Ext, ExtIP, Ext]);
+    FState.ExtAddr := Format('%s:%d', [ExtIP, Ext]);
+  finally
+    FState.Lock.Leave;
+  end;
+end;
+
+procedure TPortMapper.UpnpUnmap;
+var
+  Resp: string;
+begin
+  if (FControlUrl = '') or (FExtPort = 0) then
+    Exit;
+  Soap('DeletePortMapping', Format('<NewRemoteHost></NewRemoteHost>' +
+    '<NewExternalPort>%d</NewExternalPort><NewProtocol>UDP</NewProtocol>', [FExtPort]),
+    Resp);
+end;
+
+function TPortMapper.PmpMap(ALifetime: Cardinal): Boolean;
+var
+  Route: TMibIpForwardRow;
+  Udp: TIdUDPClient;
+  Req, Resp: TIdBytes;
+  N: Integer;
+  PeerIP, ExtIP: string;
+  PeerPort, Ext: Word;
+begin
+  Result := False;
+  if FGateway = '' then
+  begin
+    FillChar(Route, SizeOf(Route), 0);
+    if GetBestRoute($08080808, 0, Route) <> 0 then
+      Exit;
+    FGateway := Format('%d.%d.%d.%d', [Route.dwForwardNextHop and $FF,
+      (Route.dwForwardNextHop shr 8) and $FF, (Route.dwForwardNextHop shr 16) and $FF,
+      Route.dwForwardNextHop shr 24]);
+    if (FGateway = '0.0.0.0') or not IsPrivateIP(FGateway) then
+    begin
+      FGateway := '';
+      Exit;
+    end;
+  end;
+  Udp := TIdUDPClient.Create(nil);
+  try
+    try
+      Udp.IPVersion := Id_IPv4;
+      Udp.BoundIP := FLocalIP;
+      // The router's public address: [version 0][op 0]
+      ExtIP := '';
+      if ALifetime > 0 then
+      begin
+        SetLength(Req, 2);
+        Req[0] := 0;
+        Req[1] := 0;
+        Udp.SendBuffer(FGateway, 5351, Req);
+        SetLength(Resp, 64);
+        N := Udp.ReceiveBuffer(Resp, PeerIP, PeerPort, 1500);
+        if (N < 12) or (Resp[1] <> 128) or (Resp[2] <> 0) or (Resp[3] <> 0) then
+          Exit;  // no NAT-PMP here
+        ExtIP := Format('%d.%d.%d.%d', [Resp[8], Resp[9], Resp[10], Resp[11]]);
+        if IsPrivateIP(ExtIP) then
+        begin
+          Note('NAT-PMP works, but the router''s own address ' + ExtIP +
+            ' is private (a second router or the provider in front)');
+          Exit;
+        end;
+      end;
+      // Map UDP: [0][1][0 0][internal port][suggested external port][lifetime]
+      SetLength(Req, 12);
+      Req[0] := 0;
+      Req[1] := 1;
+      Req[2] := 0;
+      Req[3] := 0;
+      Req[4] := Hi(FPort);
+      Req[5] := Lo(FPort);
+      Ext := FPort;
+      if FExtPort <> 0 then
+        Ext := FExtPort;
+      Req[6] := Hi(Ext);
+      Req[7] := Lo(Ext);
+      Req[8] := (ALifetime shr 24) and $FF;
+      Req[9] := (ALifetime shr 16) and $FF;
+      Req[10] := (ALifetime shr 8) and $FF;
+      Req[11] := ALifetime and $FF;
+      Udp.SendBuffer(FGateway, 5351, Req);
+      if ALifetime = 0 then
+        Exit(True);  // removed; no need to wait
+      SetLength(Resp, 64);
+      N := Udp.ReceiveBuffer(Resp, PeerIP, PeerPort, 1500);
+      if (N < 16) or (Resp[1] <> 129) or (Resp[2] <> 0) or (Resp[3] <> 0) then
+        Exit;
+      Ext := (Resp[10] shl 8) or Resp[11];
+      FExtPort := Ext;
+      FState.Lock.Enter;
+      try
+        if FState.ExtAddr <> Format('%s:%d', [ExtIP, Ext]) then
+          FState.Note := Format('NAT-PMP opened UDP port %d for Reach Out (%s:%d)',
+            [Ext, ExtIP, Ext]);
+        FState.ExtAddr := Format('%s:%d', [ExtIP, Ext]);
+      finally
+        FState.Lock.Leave;
+      end;
+      Result := True;
+    except
+      Result := False;
+    end;
+  finally
+    Udp.Free;
+  end;
+end;
+
+procedure TPortMapper.Execute;
+var
+  Method: Integer;  // 0 none, 1 UPnP, 2 NAT-PMP
+  WaitMs: Cardinal;
+  Told: Boolean;
+begin
+  NameThreadForDebugging('Reach port mapper');
+  Method := 0;
+  Told := False;
+  try
+    while not FState.Stop do
+    begin
+      if (Method in [0, 1]) and ((FControlUrl <> '') or UpnpDiscover) and UpnpMap then
+        Method := 1
+      else if (Method in [0, 2]) and PmpMap(MapLeaseSec) then
+        Method := 2
+      else
+      begin
+        if (Method = 0) and not Told then
+          Note('no port opened with UPnP or NAT-PMP (not offered, switched off ' +
+            'or refused); direct links then depend on the NAT alone');
+        Told := True;
+        Method := 0;
+        FControlUrl := '';
+        FState.Lock.Enter;
+        try
+          FState.ExtAddr := '';
+        finally
+          FState.Lock.Leave;
+        end;
+      end;
+      // Renew at half the lease; nothing found: look again in 10 minutes
+      if Method = 0 then
+        WaitMs := 10 * 60 * 1000
+      else
+        WaitMs := MapLeaseSec * 1000 div 2;
+      FState.Wake.WaitFor(WaitMs);
+    end;
+    // Going away: close the port again
+    if Method = 1 then
+      UpnpUnmap
+    else if Method = 2 then
+      PmpMap(0);
+  except
+    // never take Reach Out down for this
+  end;
 end;
 
 procedure TReachClient.StunTick;
@@ -2320,11 +2886,17 @@ begin
   Req[1] := $01;
   Req[4] := $21; Req[5] := $12; Req[6] := $A4; Req[7] := $42;  // magic cookie
   Move(FStunTid[0], Req[8], 12);
-  for Addr in Lookup.Addrs do
+  // One round: what each server answers tells the NAT type (HandleStun)
+  SetLength(FStunRoundIPs, Length(Lookup.Addrs));
+  FStunSeen[0] := '';
+  FStunSeen[1] := '';
+  for I := 0 to High(Lookup.Addrs) do
   begin
-    I := Pos(':', Addr);
+    Addr := Lookup.Addrs[I];
+    FStunRoundIPs[I] := Copy(Addr, 1, Pos(':', Addr) - 1);
     try
-      SendRaw(Copy(Addr, 1, I - 1), StrToIntDef(Copy(Addr, I + 1, 6), 3478), Req);
+      SendRaw(FStunRoundIPs[I], StrToIntDef(Copy(Addr, Pos(':', Addr) + 1, 6), 3478),
+        Req);
     except
       // best effort
     end;
@@ -2341,13 +2913,24 @@ begin
   end;
 end;
 
-function TReachClient.HandleStun(const AData: TBytes): Boolean;
+function TReachClient.HandleStun(const AData: TBytes; const AIP: string): Boolean;
 var
-  N, P, AttrType, AttrLen, I: Integer;
+  N, P, AttrType, AttrLen, I, Idx, P0, P1, Step: Integer;
   MPort: Word;
   A: array[0..3] of Byte;
-  Xor_: Boolean;
-  Addr: string;
+  Xor_, Changed: Boolean;
+  Addr, Nat: string;
+
+  function IPOf(const S: string): string;
+  begin
+    Result := Copy(S, 1, Pos(':', S) - 1);
+  end;
+
+  function PortOf(const S: string): Integer;
+  begin
+    Result := StrToIntDef(Copy(S, Pos(':', S) + 1, 6), 0);
+  end;
+
 begin
   // A Binding Success Response with our transaction ID
   N := Length(AData);
@@ -2384,14 +2967,218 @@ begin
     end;
     Inc(P, 4 + ((AttrLen + 3) and not 3));
   end;
-  if (Addr = '') or (Addr = FPublicAddr) then
+  if Addr = '' then
     Exit;
-  FPublicAddr := Addr;
-  FStunNext := Ticks + StunRefreshMs;
-  Log('Public address of this PC (STUN): ' + Addr);
+  Idx := 0;
+  for I := 0 to Min(High(FStunRoundIPs), 1) do
+    if FStunRoundIPs[I] = AIP then
+      Idx := I;
+  FStunSeen[Idx] := Addr;
+  Changed := False;
+  // The address: a new public IP, or (easy NAT) a new port
+  if (FPublicAddr = '') or (IPOf(Addr) <> IPOf(FPublicAddr)) or
+     ((FNatInfo = 'E') and (Addr <> FPublicAddr)) then
+  begin
+    FPublicAddr := Addr;
+    FStunNext := Ticks + StunRefreshMs;
+    Log('Public address of this PC (STUN): ' + Addr);
+    Changed := True;
+  end;
+  // Both servers answered: the same port for both = an easy NAT; ports that
+  // go up (or down) by a small step = a symmetric NAT whose next ports can be
+  // guessed; anything else = random ports
+  if (FStunSeen[0] <> '') and (FStunSeen[1] <> '') then
+  begin
+    P0 := PortOf(FStunSeen[0]);
+    P1 := PortOf(FStunSeen[1]);
+    Step := P1 - P0;
+    if FStunSeen[0] = FStunSeen[1] then
+      Nat := 'E'
+    else if (IPOf(FStunSeen[0]) = IPOf(FStunSeen[1])) and (Step <> 0) and
+      (Abs(Step) <= 50) then
+      Nat := Format('S%d:%d', [Step, P1])
+    else
+      Nat := 'R';
+    if Nat <> FNatInfo then
+    begin
+      // A symmetric NAT's port moves every round: only log a new kind
+      if (FNatInfo = '') or (FNatInfo[1] <> Nat[1]) then
+        Log('NAT of this network (STUN): ' + IfThen(Nat = 'E', 'easy',
+          IfThen(Nat = 'R', 'symmetric, random ports',
+          'symmetric, ports in steps of ' + IntToStr(Step))));
+      FNatInfo := Nat;
+      Changed := True;
+    end;
+  end;
   // Tell the relay now, not at the next HELLO
-  if FRelay <> nil then
+  if Changed and (FRelay <> nil) then
     SendHello;
+end;
+
+function TReachClient.HelloExtra: string;
+begin
+  Result := '';
+  if FNatInfo <> '' then
+    Result := 'nat=' + FNatInfo;
+  if FOpenAddr <> '' then
+    Result := Result + IfThen(Result <> '', ';', '') + 'open=' + FOpenAddr;
+  if Result = '' then
+    Result := '-';
+end;
+
+procedure TReachClient.MapTick;
+var
+  S: TPortMapState;
+  Ext, Note: string;
+begin
+  if FMapState = nil then
+  begin
+    if not GPortMapping or (FLocalIP = '') or (FLocalIP = '127.0.0.1') or
+       (LocalPort = 0) then
+      Exit;
+    S := TPortMapState.Create;
+    FMapRef := S;
+    FMapState := S;
+    TPortMapper.Create(FMapRef, FLocalIP, LocalPort);
+    Exit;
+  end;
+  S := TPortMapState(FMapState);
+  S.Lock.Enter;
+  try
+    Ext := S.ExtAddr;
+    Note := S.Note;
+    S.Note := '';
+  finally
+    S.Lock.Leave;
+  end;
+  if Note <> '' then
+    Log('Router: ' + Note);
+  if Ext <> FOpenAddr then
+  begin
+    FOpenAddr := Ext;
+    if FRelay <> nil then
+      SendHello;
+  end;
+end;
+
+procedure TReachClient.ParsePartnerExtra(const AText: string);
+var
+  Item, Key, Value: string;
+  I: Integer;
+begin
+  // "nat=S1:40123;open=1.2.3.4:5000" (PEER field 10); '-' = nothing
+  for Item in AText.Split([';']) do
+  begin
+    I := Pos('=', Item);
+    if I < 2 then
+      Continue;
+    Key := Copy(Item, 1, I - 1);
+    Value := Copy(Item, I + 1, MaxInt);
+    if (Key = 'nat') and (Value <> '') and CharInSet(Value[1], ['E', 'S', 'R']) then
+    begin
+      FPartnerNat := Value[1];
+      if (Value[1] = 'S') and (Pos(':', Value) > 2) then
+      begin
+        FPartnerStep := StrToIntDef(Copy(Value, 2, Pos(':', Value) - 2), 0);
+        FPartnerBase := StrToIntDef(Copy(Value, Pos(':', Value) + 1, 6), 0);
+        if (FPartnerStep = 0) or (Abs(FPartnerStep) > 50) then
+          FPartnerNat := 'R';
+      end;
+    end
+    else if (Key = 'open') and (Pos(':', Value) > 7) then
+      FPartnerOpen := Value;
+  end;
+end;
+
+function TReachClient.NextPredictedPort: Integer;
+var
+  K: Integer;
+  Base: Word;
+begin
+  // Symmetric NAT with a step: the ports after the last ones it gave out,
+  // nearest first, after the port the relay saw and the one STUN saw in turn.
+  // Random ports: random guesses (a few percent chance per burst).
+  Inc(FPredictK);
+  if FPartnerNat = 'R' then
+    Exit(1024 + Random(65536 - 1024));
+  K := (FPredictK + 1) div 2;
+  if K > PredictMaxSteps then
+  begin
+    FPredictK := 1;
+    K := 1;
+  end;
+  if Odd(FPredictK) or (FPartnerBase = 0) then
+    Base := FPartnerPort
+  else
+    Base := FPartnerBase;
+  Result := Base + FPartnerStep * K;
+  if (Result < 1024) or (Result > 65535) then
+    Result := 0;
+end;
+
+procedure TReachClient.PredictBatch(ACount: Integer; const AText: string);
+var
+  I, Port: Integer;
+begin
+  if (FPartnerIP = '') or (FPeerChannel = nil) then
+    Exit;
+  for I := 1 to ACount do
+  begin
+    Port := NextPredictedPort;
+    if Port > 0 then
+      SendPeerTo(FPartnerIP, Port, AText);
+  end;
+end;
+
+function TReachClient.CanUpgrade: Boolean;
+begin
+  // Both on UDP and an address to try (on the TCP fallback only the relay can)
+  Result := (FTcp = nil) and (FPartnerRelay = 'U') and (Length(FCandidates) > 0) and
+    (FUpNonce <> '');
+end;
+
+procedure TReachClient.UpgradeTick;
+var
+  Addr: TReachAddr;
+begin
+  // Through the relay: keep looking for a direct path; both PCs do this, and
+  // PATHPROBE / PATHOK / PATHOK2 (a challenge each way) move both over
+  if not FPeerViaRelay or not CanUpgrade or (FUpTries >= UpgradeMaxTries) then
+  begin
+    FPunchTimer.Enabled := False;
+    Exit;
+  end;
+  if Ticks < FUpNext then
+    Exit;
+  Inc(FUpTries);
+  for Addr in FCandidates do
+    SendPeerTo(Addr.IP, Addr.Port, 'PATHPROBE ' + FUpNonce);
+  if FPredict then
+    PredictBatch(PredictPerTick, 'PATHPROBE ' + FUpNonce);
+  if FUpTries < 30 then
+    FUpNext := Ticks + 1000
+  else if FUpTries < 90 then
+    FUpNext := Ticks + 5000
+  else
+    FUpNext := Ticks + 30000;
+end;
+
+procedure TReachClient.SwitchDirect(const AIP: string; APort: Word);
+begin
+  if not FPeerViaRelay or (AIP = '') then
+    Exit;
+  FPeer.IP := AIP;
+  FPeer.Port := APort;
+  FPeerViaRelay := False;
+  FPunchTimer.Enabled := False;
+  FLastDirectRx := Ticks;
+  GLastLinkInfo := FormatDateTime('yyyy-mm-dd hh:nn', Now) + ': with ' +
+    FormatReachID(FPartnerID) + ' first through the server, then directly to ' +
+    PeerAddress;
+  Log('The session now goes directly to ' + PeerAddress +
+    ' (it went through the server)');
+  if Assigned(FOnPathChanged) then
+    FOnPathChanged(Self);
 end;
 
 procedure TReachClient.LockPeer(const AIP: string; APort: Word);
@@ -2405,6 +3192,18 @@ begin
   FState := rsConnected;
   FLastPeerRx := Ticks;
   FPingTimer.Enabled := True;
+  // Through the relay: keep trying for a direct path during the session
+  FWasRelay := FPeerViaRelay;
+  FLastDirectRx := Ticks;
+  FUpCand.IP := '';
+  if FPeerViaRelay then
+  begin
+    FUpNonce := BytesToHex(RandomBytes(8));
+    FUpTries := 0;
+    FUpNext := Ticks + 1000;
+    if CanUpgrade then
+      FPunchTimer.Enabled := True;
+  end;
   if FPeerViaRelay then
     GLastLinkInfo := FormatDateTime('yyyy-mm-dd hh:nn', Now) + ': with ' +
       FormatReachID(FPartnerID) + ' through the server (no direct path found)'
@@ -2453,6 +3252,10 @@ begin
   FInitiator := False;
   FPeerViaRelay := False;
   FRelayPunch := False;
+  FWasRelay := False;
+  FUpNonce := '';
+  FUpCand.IP := '';
+  FPredict := False;
   FLimitEnd := 0;
   if WasConnected then
     SendRelay('SESSION END');
@@ -2499,8 +3302,25 @@ end;
 
 procedure TReachClient.PingTimer(Sender: TObject);
 begin
-  if FState = rsConnected then
-    SendPeerTo(FPeer.IP, FPeer.Port, 'PING');
+  if FState <> rsConnected then
+    Exit;
+  // Moved from the relay to a direct path that went quiet: back to the relay
+  // (it still passes our packets on) and look for a direct path again
+  if FWasRelay and not FPeerViaRelay and (Ticks - FLastDirectRx > DirectQuietMs) then
+  begin
+    FPeer.IP := '';
+    FPeer.Port := 0;
+    FPeerViaRelay := True;
+    FUpCand.IP := '';
+    FUpTries := 0;
+    FUpNext := Ticks + 5000;
+    if CanUpgrade then
+      FPunchTimer.Enabled := True;
+    Log('No answer on the direct path for 10 s: the session goes through the server again');
+    if Assigned(FOnPathChanged) then
+      FOnPathChanged(Self);
+  end;
+  SendPeerTo(FPeer.IP, FPeer.Port, 'PING');
 end;
 
 procedure TReachClient.SendText(const AText: string);
@@ -2538,20 +3358,38 @@ var
   Plain: TBytes;
   Text, Cmd: string;
   Parts: TArray<string>;
+  OffPath: Boolean;
+  I: Integer;
 begin
   if not (FState in [rsPunching, rsConnected]) or (FPeerChannel = nil) then
     Exit;
-  if (FState = rsConnected) and ((AIP <> FPeer.IP) or (APort <> FPeer.Port)) then
+  // In a session only the partner's address counts; a session that started
+  // through the relay also takes the relay's copies and direct path probes
+  OffPath := (FState = rsConnected) and ((AIP <> FPeer.IP) or (APort <> FPeer.Port));
+  if OffPath and not FWasRelay then
     Exit;
   // Anything that does not decrypt with this session's key is dropped
   if not FPeerChannel.Open(AData, Plain) or (Length(Plain) = 0) then
     Exit;
   if FState = rsConnected then
+  begin
     FLastPeerRx := Ticks;  // the partner is alive
+    if (AIP <> '') and not OffPath then
+      FLastDirectRx := Ticks;
+  end;
 
   // Binary packets (first byte >= $80) belong to the screen sharing session
   if Plain[0] >= $80 then
   begin
+    // Straight from an address the partner probed us from while we still go
+    // through the relay: the partner switched to the direct path, follow it
+    if OffPath and (AIP <> '') then
+    begin
+      if FPeerViaRelay and (FUpCand.IP = AIP) and (FUpCand.Port = APort) then
+        SwitchDirect(AIP, APort)
+      else
+        Exit;
+    end;
     if (FState = rsConnected) and Assigned(FOnData) then
       FOnData(Self, TIdBytes(Plain));
     Exit;
@@ -2562,6 +3400,43 @@ begin
   if Length(Parts) = 0 then
     Exit;
   Cmd := Parts[0];
+  // Relay -> direct during a session (2026-12-18). Older Reach Out ignores these.
+  //   PATHPROBE <ours>          sent to the partner's direct addresses
+  //   PATHOK <ours> <theirs>    answer, to where the probe came from
+  //   PATHOK2 <theirs>          the prober switched; the answerer switches too
+  if Cmd = 'PATHPROBE' then
+  begin
+    if (FState = rsConnected) and FWasRelay and (AIP <> '') and (Length(Parts) >= 2) then
+    begin
+      SendPeerTo(AIP, APort, 'PATHOK ' + Parts[1] + ' ' +
+        IfThen(FUpNonce = '', '-', FUpNonce));
+      FUpCand.IP := AIP;
+      FUpCand.Port := APort;
+    end;
+    Exit;
+  end;
+  if Cmd = 'PATHOK' then
+  begin
+    if (FState = rsConnected) and FPeerViaRelay and (AIP <> '') and
+       (Length(Parts) >= 3) and (FUpNonce <> '') and (Parts[1] = FUpNonce) then
+    begin
+      SwitchDirect(AIP, APort);
+      if Parts[2] <> '-' then
+        for I := 1 to 3 do
+          SendPeerTo(AIP, APort, 'PATHOK2 ' + Parts[2]);
+    end;
+    Exit;
+  end;
+  if Cmd = 'PATHOK2' then
+  begin
+    if (FState = rsConnected) and FPeerViaRelay and (AIP <> '') and
+       (Length(Parts) >= 2) and (FUpNonce <> '') and (Parts[1] = FUpNonce) then
+      SwitchDirect(AIP, APort);
+    Exit;
+  end;
+  // Anything else from another direct address (a late punch) is not for us
+  if OffPath and (AIP <> '') then
+    Exit;
   if Cmd = 'PUNCH' then
   begin
     SendPeerTo(AIP, APort, 'PUNCHACK');
@@ -2638,7 +3513,7 @@ begin
   if Length(AData) = 0 then
     Exit;
   // A STUN server's answer: our public address (never an encrypted packet)
-  if HandleStun(AData) then
+  if HandleStun(AData, AIP) then
     Exit;
   // On a backup server: the first server answered the probe (ProbePrimary)
   if (FHostIndex > 0) and (FPrimaryIP <> '') and (AIP = FPrimaryIP) and

@@ -1280,3 +1280,48 @@ reach it, so the session always went through the relay.
   address field stays as it was). Both on private addresses (same network as
   the relay): unchanged. The relay logs "... is on this server's network:
   ... gets its public address ...".
+
+## NAT type, router port opening and relay-to-direct (2026-12-18)
+
+### NAT type (client, STUN)
+Each STUN round asks both servers from the Reach Out socket. Same mapped
+address from both = easy NAT (`E`). Same IP, ports differing by a small step
+(1..50, either sign) = symmetric with sequential ports (`S<step>:<port>`,
+`port` = the mapping the second server saw). Anything else = random (`R`).
+
+### Port opening on the router (client)
+A thread opens the Reach Out UDP port on the router: UPnP IGD first (SSDP
+M-SEARCH for InternetGatewayDevice:1, then WANIPConnection:2/1 or
+WANPPPConnection:1 `AddPortMapping` UDP, external port = local port, lease
+3600 s, 725 -> lease 0, 718 -> another port; `GetExternalIPAddress`), else
+NAT-PMP (gateway from GetBestRoute, UDP 5351, op 0 + op 1). Renewed every
+30 minutes, removed when Reach Out closes. Not used when the router's own
+address is private (double NAT). Off with `GPortMapping := False`.
+
+### HELLO field 9 / PEER field 10
+`HELLO ... <public ip:port | -> <extra | ->` where extra is
+`nat=<E|S<step>:<port>|R>` and/or `open=<ip:port>` joined by `;`. The relay
+keeps it when it has only letters, digits and `= : ; . -` (at most 120
+characters) and appends it unread to `PEER` as field 10 (`-` = none):
+`PEER <ip> <port> <lip> <lport> <key> <id> - <U|T> <extra | ->`.
+
+### Punching with prediction (client)
+- `open=` of the partner is one more punch address.
+- Partner `S` or `R` and this PC not `S`/`R`: besides the normal addresses,
+  every 200 ms punch tick sends `PUNCH` to 40 more ports of the partner's
+  public IP: for `S`, relay-seen port + step x k and STUN port + step x k
+  (k = 1..1500, nearest first, alternating); for `R`, random ports 1024-65535.
+  The partner answers `PUNCHACK` to wherever a `PUNCH` came from (unchanged).
+
+### Relay to direct during a session
+A session that started through the relay keeps looking for a direct path
+while both PCs are on UDP: every 1 s (first 30 tries), then every 5 s (to 90),
+then every 30 s (to 150): `PATHPROBE <n1>` to the partner's addresses (and 40
+predicted ports when predicting). The partner answers `PATHOK <n1> <n2>` to
+the sender (n2 = its own challenge, `-` when it has none) and remembers that
+address. The prober, on a `PATHOK` with its own n1, switches its session to
+that address and sends `PATHOK2 <n2>` three times; the partner switches on
+`PATHOK2` with its own n2, or when session data arrives from the address it
+remembered. Packets through the relay stay accepted for the whole session.
+When the direct path is silent for 10 s the session goes through the relay
+again and the search starts over. Older Reach Out ignores these commands.
