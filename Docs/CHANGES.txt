@@ -231,9 +231,21 @@ Fixed
   a few more times (up to 10 frames, at double the bitrate) as soon as the
   screen is still for 80 ms, so it is sharp again within about a third of a
   second. Only after a frame that was really squeezed (not for a blinking
-  cursor), and not in gaming mode. Only the helped PC needs this version.
+  cursor), and not in gaming mode. After that a still screen keeps sending 5
+  frames a second (a few hundred bytes each once sharp), so the picture never
+  stops at 0 frames a second and keeps getting sharper, also with a graphics
+  card encoder that does not take the higher bitrate. These repeats do not
+  count when Reach Out decides between 30 and 60 frames a second. Only the
+  helped PC needs this version.
 
 Changed
+- Faster file transfer: files, copied pictures and long chat texts no longer
+  wait for a fixed small number of pieces to be confirmed. The amount on its
+  way grows with the link, confirmations go out at once, and after a lost
+  packet only the missing pieces are sent again (no more 300 ms pauses).
+  With the free version through the server, files keep just under the
+  server's speed limit so nothing gets dropped. Fastest when both PCs have
+  this version; older ones still work.
 - The first TCP fallback port is now 8445 (was 8443): default list
   8445,443,80 in Reach Out, the relay and the Manager; the relay setup opens
   TCP 8445 and removes its old 8443 rule; the license check, self-test probe

@@ -234,7 +234,7 @@ const
   MaxClipPixels = 40 * 1000 * 1000;    // nor pictures with more pixels than this
   MaxClipFiles = 2000;                 // copied files shared through the clipboard:
   MaxClipBytes = Int64(200) * 1024 * 1024;  // at most this many and this much
-  FileBacklog = 48;            // file messages queued before waiting for acks
+  FileBacklogExtra = 32;       // file messages queued beyond the channel's window
   FileChunk = MsgPayload - 4;  // [id:4] + data
   ThumbWidth = 192;            // little screen pictures for the helper
   ThumbEveryMs = 1500;
@@ -1311,8 +1311,9 @@ begin
       FChannel.Post(mkClipFileOffer, Data);
     end;
   end;
-  // Keep a modest number of pieces in flight; the channel paces the rest
-  while (FTx <> nil) and (FChannel.Backlog < FileBacklog) do
+  // Keep the channel's window full (it grows with the link) and a little
+  // more queued, so the pieces keep moving between two ticks
+  while (FTx <> nil) and (FChannel.Backlog < FChannel.Window + FileBacklogExtra) do
   begin
     SetLength(Data, 4 + FileChunk);
     Move(FTxID, Data[0], 4);
@@ -1343,7 +1344,8 @@ var
   Len: Integer;
 begin
   // The clipboard picture, a few parts at a time, so chat and files keep moving
-  while (FImgPos < Length(FImgOut)) and (FChannel.Backlog < FileBacklog) do
+  while (FImgPos < Length(FImgOut)) and
+    (FChannel.Backlog < FChannel.Window + FileBacklogExtra) do
   begin
     Len := Min(MsgPayload, Length(FImgOut) - FImgPos);
     FChannel.Post(mkClipImage, Copy(FImgOut, FImgPos, Len),

@@ -1231,3 +1231,28 @@ time gaming mode is on. Ctrl+Alt+G and F11 stay on the helper's PC.
   graphics-card capture an unchanged screen costs almost nothing (DXGI
   timeout = keep the last picture), so a new frame goes out within ~2 ms of
   being drawn.
+
+## Faster message channel (2026-12-18)
+
+The reliable message channel (`PKT_MSG` / `PKT_MSG_ACK`, chat, clipboard,
+files) is unchanged on the wire except for one optional addition:
+
+- `PKT_MSG_ACK` may be 37 bytes instead of 5: `[type][delivered:4][bitmap:32]`.
+  Bit `i` (byte `i div 8`, bit `i mod 8`, least significant first) set means
+  message `delivered + 2 + i` arrived ahead of a gap and is kept. A sender that
+  reads only the first 5 bytes still works (older Reach Out does just that).
+  The receiver adds the bitmap only while it holds messages ahead of a gap.
+- The receiver acknowledges at once (not on its next 10 ms tick) after every
+  4 messages, after a message ahead of a gap, after a resend it already had,
+  and while it fills a gap. Its timer still acknowledges whatever is left.
+- Sender (no wire change): window of 4 to 256 messages (starts at 32, slow
+  start, halved once per loss, back to 32 after a quiet second); resend time
+  = smoothed round trip + 4 x its variation + 20 ms (60-2000 ms, doubled on a
+  timeout, 300 ms until measured); a message is sent again at once when a
+  message 3 or more further on was reported in the bitmap; messages in the
+  bitmap are not sent again. Sending starts as soon as an acknowledgement
+  makes room. Keep at most 256 messages ahead of a gap on the receiving side
+  (512 in Reach Out).
+- Free relay (`RELAYSPEED` received and the link goes through the relay): the
+  channel paces itself to 3/4 of that speed, because the relay drops what goes
+  over it and the screen needs the rest.

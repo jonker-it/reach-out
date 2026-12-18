@@ -27,7 +27,8 @@ unit ReachFrames;
 interface
 
 uses
-  System.SysUtils, System.Classes, System.Generics.Collections, IdGlobal;
+  System.SysUtils, System.Classes, System.Generics.Collections, System.Math,
+  IdGlobal;
 
 const
   PKT_FRAME_CHUNK = $81;  // [type][frame:4][index:2][count:2][payload]
@@ -317,6 +318,13 @@ type
   /// UDP link, for chat, clipboard, files and commands. Every message is
   /// numbered; the receiver delivers them in order and acknowledges the
   /// highest one it has delivered; the sender resends what is not acknowledged.
+  ///
+  /// 2026-12-18 (faster file transfer): the window grows and shrinks with the
+  /// link (slow start, halved on a loss, at most MsgMaxWindow), the resend
+  /// time follows the measured round trip, and the acknowledgement may carry
+  /// a bitmap of the messages that arrived ahead of a gap, so only the missing
+  /// ones are sent again. Older Reach Out reads only the first 5 bytes of an
+  /// acknowledgement and still works.
   TMsgChannel = class
   private
     type
@@ -324,6 +332,9 @@ type
         Seq: Cardinal;
         Packet: TIdBytes;
         LastSent: UInt64;   // 0 = not sent yet
+        Sends: Integer;     // how often it was sent
+        Sacked: Boolean;    // the receiver has it (ahead of a gap)
+        FastDone: Boolean;  // sent again once because later ones arrived
       end;
     var
       FOut: TList<TOutMsg>;
@@ -331,6 +342,27 @@ type
       FDelivered: Cardinal;  // highest sequence delivered in order
       FEarly: TDictionary<Cardinal, TIdBytes>;  // arrived ahead of a gap
       FAckDue: Boolean;
+      FAckUrgent: Boolean;   // a gap or a resend: acknowledge at once
+      FRxSinceAck: Integer;  // messages taken since the last acknowledgement
+      // Sender: congestion window (messages), round trip and resend time
+      FCwnd: Double;
+      FSsthresh: Double;
+      FSrtt: Double;         // ms, 0 = not measured yet
+      FRttVar: Double;
+      FRto: Cardinal;        // ms
+      FRecoverSeq: Cardinal; // one window halving per loss
+      FHighestSacked: Cardinal;
+      FLastSend: UInt64;     // when Poll last sent a message
+      // Optional pacing (bytes per second, 0 = none): a free relay drops
+      // what goes over its limit, so stay under it
+      FRate: Integer;
+      FTokens: Double;
+      FTokLast: UInt64;
+    procedure Grow(ACount: Integer);
+    procedure LossEvent(ATimeout: Boolean);
+    function MakeAck: TIdBytes;
+    function GetWindow: Integer;
+    procedure SetRate(AValue: Integer);
   public
     constructor Create;
     destructor Destroy; override;
@@ -348,6 +380,13 @@ type
     /// Feeds a PKT_MSG packet; returns the messages that are now in order.
     function HandleMsg(const AData: TIdBytes): TArray<TChannelMsg>;
     procedure HandleAck(const AData: TIdBytes);
+    /// After HandleMsg: an acknowledgement to send right away (every few
+    /// messages, or at once after a gap), nil when the timer's Poll can do it.
+    function TakeAck: TIdBytes;
+    /// Messages that may be on their way at once now (the congestion window).
+    property Window: Integer read GetWindow;
+    /// Bytes per second the channel may send (0 = no limit).
+    property RateLimit: Integer read FRate write SetRate;
   end;
 
 function MakePacket(AType: Byte): TIdBytes;
@@ -1079,9 +1118,17 @@ end;
 
 const
   MsgHeader = 7;          // [type][seq:4][kind:1][flags:1]
-  MsgWindow = 64;         // messages in flight before waiting for acknowledgements
-  MsgResendMs = 300;      // resend a message not acknowledged after this long
-  MsgMaxEarly = 256;      // out-of-order messages kept while waiting for a gap
+  MsgMinWindow = 4;       // messages in flight, at least
+  MsgStartWindow = 32;    // at the start, before the link is measured
+  MsgMaxWindow = 256;     // at most (older Reach Out keeps 256 ahead of a gap)
+  MsgStartRtoMs = 300;    // resend time before a round trip was measured
+  MsgMinRtoMs = 60;
+  MsgMaxRtoMs = 2000;
+  MsgTimerSlackMs = 20;   // acknowledgements may wait for the other PC's timer
+  MsgMaxEarly = 512;      // out-of-order messages kept while waiting for a gap
+  MsgSackBits = 256;      // acknowledgement bitmap: Delivered+2 .. +257
+  MsgAckEvery = 4;        // acknowledge at once after this many messages
+  MsgDupThresh = 3;       // a message this far behind one that arrived: lost
 
 constructor TMsgChannel.Create;
 begin
@@ -1089,6 +1136,9 @@ begin
   FOut := TList<TOutMsg>.Create;
   FEarly := TDictionary<Cardinal, TIdBytes>.Create;
   FNextSeq := 1;
+  FCwnd := MsgStartWindow;
+  FSsthresh := MsgMaxWindow;
+  FRto := MsgStartRtoMs;
 end;
 
 destructor TMsgChannel.Destroy;
@@ -1102,6 +1152,7 @@ procedure TMsgChannel.Post(AKind: Byte; const APayload: TBytes; AMore: Boolean);
 var
   M: TOutMsg;
 begin
+  M := Default(TOutMsg);
   M.Seq := FNextSeq;
   Inc(FNextSeq);
   SetLength(M.Packet, MsgHeader + Length(APayload));
@@ -1142,38 +1193,161 @@ begin
   Result := FOut.Count;
 end;
 
+function TMsgChannel.GetWindow: Integer;
+begin
+  Result := Trunc(FCwnd);
+  if Result < MsgMinWindow then
+    Result := MsgMinWindow
+  else if Result > MsgMaxWindow then
+    Result := MsgMaxWindow;
+end;
+
+procedure TMsgChannel.SetRate(AValue: Integer);
+begin
+  if AValue < 0 then
+    AValue := 0;
+  if AValue = FRate then
+    Exit;
+  FRate := AValue;
+  FTokens := 0;
+  FTokLast := TThread.GetTickCount64;
+end;
+
+procedure TMsgChannel.Grow(ACount: Integer);
+var
+  I: Integer;
+begin
+  // Slow start until the first loss, then about one more message per round trip
+  for I := 1 to ACount do
+    if FCwnd < FSsthresh then
+      FCwnd := FCwnd + 1
+    else
+      FCwnd := FCwnd + 1 / FCwnd;
+  if FCwnd > MsgMaxWindow then
+    FCwnd := MsgMaxWindow;
+end;
+
+procedure TMsgChannel.LossEvent(ATimeout: Boolean);
+begin
+  // Once per window of messages: the ones lost in the same burst count once
+  if (FOut.Count > 0) and (FOut[0].Seq <= FRecoverSeq) then
+    Exit;
+  FRecoverSeq := FNextSeq - 1;
+  FSsthresh := FCwnd / 2;
+  if FSsthresh < MsgMinWindow then
+    FSsthresh := MsgMinWindow;
+  FCwnd := FSsthresh;
+  if ATimeout then
+  begin
+    FRto := FRto * 2;
+    if FRto > MsgMaxRtoMs then
+      FRto := MsgMaxRtoMs;
+  end;
+end;
+
+function TMsgChannel.MakeAck: TIdBytes;
+var
+  I: Integer;
+  Seq: Cardinal;
+begin
+  FAckDue := False;
+  FAckUrgent := False;
+  FRxSinceAck := 0;
+  if FEarly.Count = 0 then
+  begin
+    SetLength(Result, 5);
+    Result[0] := PKT_MSG_ACK;
+    Move(FDelivered, Result[1], 4);
+    Exit;
+  end;
+  // [type][delivered:4][bitmap:32]: bit I = message Delivered + 2 + I arrived
+  SetLength(Result, 5 + MsgSackBits div 8);
+  FillChar(Result[0], Length(Result), 0);
+  Result[0] := PKT_MSG_ACK;
+  Move(FDelivered, Result[1], 4);
+  for Seq in FEarly.Keys do
+  begin
+    I := Integer(Seq - FDelivered) - 2;
+    if (I >= 0) and (I < MsgSackBits) then
+      Result[5 + I div 8] := Result[5 + I div 8] or (1 shl (I mod 8));
+  end;
+end;
+
+function TMsgChannel.TakeAck: TIdBytes;
+begin
+  if FAckDue and (FAckUrgent or (FRxSinceAck >= MsgAckEvery)) then
+    Result := MakeAck
+  else
+    Result := nil;
+end;
+
 function TMsgChannel.Poll: TArray<TIdBytes>;
 var
-  I, N: Integer;
+  I, N, Limit: Integer;
   Tick: UInt64;
   M: TOutMsg;
-  Ack: TIdBytes;
+  Send, Lost: Boolean;
 begin
   Result := nil;
   N := 0;
   Tick := TThread.GetTickCount64;
-  for I := 0 to FOut.Count - 1 do
+  if FRate > 0 then
   begin
-    if I >= MsgWindow then
-      Break;
+    // Refill the pacing bucket; at most a quarter of a second can be saved up
+    FTokens := FTokens + (Tick - FTokLast) * FRate / 1000;
+    if FTokens > FRate / 4 then
+      FTokens := FRate / 4;
+    FTokLast := Tick;
+  end;
+  // After a quiet second the link may have changed: start again moderately
+  // instead of firing a whole large window at once
+  if (FOut.Count > 0) and (FOut[0].LastSent = 0) and (Tick - FLastSend > 1000) and
+     (FCwnd > MsgStartWindow) then
+    FCwnd := MsgStartWindow;
+  Limit := Min(FOut.Count, Window);
+  for I := 0 to Limit - 1 do
+  begin
     M := FOut[I];
-    if (M.LastSent = 0) or (Tick - M.LastSent >= MsgResendMs) then
+    if M.Sacked then
+      Continue;
+    Send := False;
+    Lost := False;
+    if M.LastSent = 0 then
+      Send := True
+    else if Tick - M.LastSent >= FRto then
     begin
-      M.LastSent := Tick;
-      FOut[I] := M;
-      SetLength(Result, N + 1);
-      Result[N] := M.Packet;
-      Inc(N);
+      Send := True;
+      Lost := True;
+      LossEvent(True);
+    end
+    else if not M.FastDone and (FHighestSacked >= M.Seq + MsgDupThresh) then
+    begin
+      // Later messages arrived and this one did not: send it again now
+      Send := True;
+      Lost := True;
+      M.FastDone := True;
+      LossEvent(False);
     end;
+    if not Send then
+      Continue;
+    if (FRate > 0) and (FTokens < Length(M.Packet)) then
+      Break;  // over the pace: the next tick goes on
+    if FRate > 0 then
+      FTokens := FTokens - Length(M.Packet);
+    if Lost then
+      M.FastDone := True;  // a timeout resend counts as the fast one too
+    M.LastSent := Tick;
+    FLastSend := Tick;
+    Inc(M.Sends);
+    FOut[I] := M;
+    SetLength(Result, N + 1);
+    Result[N] := M.Packet;
+    Inc(N);
   end;
   if FAckDue then
   begin
-    FAckDue := False;
-    SetLength(Ack, 5);
-    Ack[0] := PKT_MSG_ACK;
-    Move(FDelivered, Ack[1], 4);
     SetLength(Result, N + 1);
-    Result[N] := Ack;
+    Result[N] := MakeAck;
   end;
 end;
 
@@ -1188,16 +1362,24 @@ begin
   if Length(AData) < MsgHeader then
     Exit;
   FAckDue := True;  // always answer, so a lost acknowledgement is repaired
+  Inc(FRxSinceAck);
   Seq := ReadCardinal(AData, 1);
   if Seq <= FDelivered then
-    Exit;  // already delivered: only the acknowledgement was lost
+  begin
+    FAckUrgent := True;  // a resend: our acknowledgement was lost
+    Exit;
+  end;
   if Seq > FDelivered + 1 then
   begin
-    // Ahead of a gap: keep it until the missing ones arrive
+    // Ahead of a gap: keep it until the missing ones arrive, and tell the
+    // sender at once which ones are missing
+    FAckUrgent := True;
     if (FEarly.Count < MsgMaxEarly) and not FEarly.ContainsKey(Seq) then
       FEarly.Add(Seq, Copy(AData, 0, Length(AData)));
     Exit;
   end;
+  if FEarly.Count > 0 then
+    FAckUrgent := True;  // a gap is being filled: say so quickly
   // Deliver this one and everything queued behind it
   N := 0;
   Pkt := AData;
@@ -1217,13 +1399,75 @@ end;
 
 procedure TMsgChannel.HandleAck(const AData: TIdBytes);
 var
-  Acked: Cardinal;
+  Acked, Seq, First: Cardinal;
+  Tick: UInt64;
+  Sample: Double;
+  Newly, I, Idx: Integer;
+  M: TOutMsg;
 begin
   if Length(AData) < 5 then
     Exit;
   Acked := ReadCardinal(AData, 1);
+  Tick := TThread.GetTickCount64;
+  Sample := -1;
+  Newly := 0;
   while (FOut.Count > 0) and (FOut[0].Seq <= Acked) do
+  begin
+    M := FOut[0];
+    // Round trip only from messages sent once (a resend is ambiguous)
+    if (M.Sends = 1) and (M.LastSent <> 0) then
+      Sample := Tick - M.LastSent;
+    if not M.Sacked then
+      Inc(Newly);
     FOut.Delete(0);
+  end;
+  // Messages that arrived ahead of a gap (newer Reach Out only)
+  if (Length(AData) >= 5 + MsgSackBits div 8) and (FOut.Count > 0) then
+  begin
+    First := FOut[0].Seq;
+    for I := 0 to MsgSackBits - 1 do
+      if (AData[5 + I div 8] and (1 shl (I mod 8))) <> 0 then
+      begin
+        Seq := Acked + 2 + Cardinal(I);
+        if Seq < First then
+          Continue;
+        Idx := Integer(Seq - First);
+        if Idx >= FOut.Count then
+          Break;
+        M := FOut[Idx];
+        if M.Sacked then
+          Continue;
+        M.Sacked := True;
+        FOut[Idx] := M;
+        Inc(Newly);
+        if Seq > FHighestSacked then
+          FHighestSacked := Seq;
+        if (M.Sends = 1) and (M.LastSent <> 0) then
+          Sample := Tick - M.LastSent;
+      end;
+  end;
+  if Sample >= 0 then
+  begin
+    if FSrtt = 0 then
+    begin
+      FSrtt := Sample;
+      if FSrtt < 1 then
+        FSrtt := 1;
+      FRttVar := Sample / 2;
+    end
+    else
+    begin
+      FRttVar := 0.75 * FRttVar + 0.25 * Abs(FSrtt - Sample);
+      FSrtt := 0.875 * FSrtt + 0.125 * Sample;
+    end;
+    FRto := Round(FSrtt + 4 * FRttVar) + MsgTimerSlackMs;
+    if FRto < MsgMinRtoMs then
+      FRto := MsgMinRtoMs
+    else if FRto > MsgMaxRtoMs then
+      FRto := MsgMaxRtoMs;
+  end;
+  if Newly > 0 then
+    Grow(Newly);
 end;
 
 end.

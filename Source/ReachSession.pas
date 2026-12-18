@@ -104,6 +104,8 @@ type
     // goes away within a fraction of a second
     FRefineLeft: Integer;    // repeat frames still to send (0 = sharp / idle)
     FRefineSmall: Integer;   // small repeat frames in a row (converged)
+    FIdleAt: Cardinal;       // timeGetTime of the last still-screen frame
+    FBlobStill: Boolean;     // CaptureBlob's frame repeats a still picture
     FMotionAt: Cardinal;     // timeGetTime of the last changed picture
     FDecoder: TH264Decoder;  // viewer
     FDecW, FDecH: Integer;
@@ -916,6 +918,7 @@ end;
 procedure TReachSession.ClientData(Sender: TObject; const AData: TIdBytes);
 var
   Msg: TChannelMsg;
+  P: TIdBytes;
 begin
   if Length(AData) = 0 then
     Exit;
@@ -923,8 +926,14 @@ begin
   if (AData[0] = PKT_MSG) or (AData[0] = PKT_MSG_ACK) then
   begin
     if AData[0] = PKT_MSG_ACK then
-      FChannel.HandleAck(AData)
+    begin
+      FChannel.HandleAck(AData);
+      // Room in the window: send the next messages now, not on the next tick
+      for P in FChannel.Poll do
+        Send(P);
+    end
     else
+    begin
       for Msg in FChannel.HandleMsg(AData) do
         if FIsViewer or FAllowed or (Msg.Kind in [mkCaps, mkAudio, mkProfile,
           mkProfilePic, mkWallpaper, mkRestartTicket]) then
@@ -933,6 +942,15 @@ begin
           // Before the person allows the session only the helper's profile and
           // settings are taken; everything else waits until then
           FEarly.Add(Msg);
+      // Acknowledge every few messages (at once after a gap), so the sender's
+      // window keeps moving without waiting for the timers on both sides
+      if FChannel <> nil then
+      begin
+        P := FChannel.TakeAck;
+        if P <> nil then
+          Send(P);
+      end;
+    end;
     Exit;
   end;
   if FIsViewer then
@@ -1289,8 +1307,13 @@ begin
     FLastCapture := T0 - FFrameGapMs;
   if Length(Blob) > 0 then
   begin
-    Inc(FStatCaptures);
-    Inc(FStatEncodeMs, timeGetTime - T0);
+    // Repeats of a still picture say nothing about whether this PC and the
+    // link keep up with moving pictures: CheckFrameRate leaves them out
+    if not FBlobStill then
+    begin
+      Inc(FStatCaptures);
+      Inc(FStatEncodeMs, timeGetTime - T0);
+    end;
     FTxLock.Enter;
     try
       FFrameTx.Start(Blob);
@@ -1596,10 +1619,12 @@ const
   // squeezed (scrolling, a window moving): sharpen once it stops. Smaller
   // ones (a blinking caret, a clock) were sent sharp already.
   RefineArmDiv = 4;
+  // A still screen still sends this many frames a second (never 0)
+  IdleFps = 5;
 var
   Bits: PByte;
   Stride, W, H, Kbps: Integer;
-  Key, Refine: Boolean;
+  Key, Refine, Idle: Boolean;
   Frame: TBytes;
   T0: Cardinal;
   Hdr: array[0..4] of Byte;
@@ -1608,6 +1633,8 @@ begin
   Result := nil;
   Key := False;
   Refine := False;
+  Idle := False;
+  FBlobStill := False;
   // H.264 video when the helper's PC can show it and this PC can encode it;
   // otherwise (or if anything about it fails) the picture tiles as before
   if FVideoWanted and not FVideoFailed then
@@ -1637,14 +1664,23 @@ begin
       // blurred (the encoder had to squeeze every moving frame into the same
       // bitrate): encode it again a few times, with more bits, until it is
       // sharp. Not in gaming mode (games move all the time).
-      if FGaming or (FRefineLeft <= 0) or (FEncoder = nil) or
+      // After that the still picture keeps going out at IdleFps (a few
+      // hundred bytes each once sharp), so the picture never stops at 0
+      // frames a second: the encoder keeps improving it a little with every
+      // frame, also when it would not take the higher bitrate above.
+      if FGaming or (FEncoder = nil) or
          (timeGetTime - FMotionAt < RefineDelayMs) or
+         ((FRefineLeft <= 0) and (timeGetTime - FIdleAt < 1000 div IdleFps)) or
          not FCapturer.LastVideo(Bits, Stride, W, H) or
          (W <> FEncW) or (H <> FEncH) then
         Exit;  // nothing to send
-      Refine := True;
+      Refine := FRefineLeft > 0;
+      Idle := not Refine;
+      FIdleAt := timeGetTime;
+      FBlobStill := True;
     end;
-    Inc(FStatGrabMs, timeGetTime - T0);
+    if not (Refine or Idle) then
+      Inc(FStatGrabMs, timeGetTime - T0);
     Key := FWantFull;
     if (FEncoder = nil) or (W <> FEncW) or (H <> FEncH) then
     begin
@@ -1704,7 +1740,7 @@ begin
         if FRefineLeft <= 0 then
           FEncoder.SetBoost(False);
       end
-      else if Length(Frame) >= FEncBudget div RefineArmDiv then
+      else if not Idle and (Length(Frame) >= FEncBudget div RefineArmDiv) then
       begin
         FRefineLeft := RefineFrames;  // a squeezed frame: sharpen when still
         FRefineSmall := 0;
@@ -2214,6 +2250,13 @@ begin
     // (the helper's profile); nothing of this PC is shared yet
     if FIsViewer or FAllowed then
       FTools.Tick;
+    // Free version on both PCs through the server: the server drops what goes
+    // over its limit, so the messages (files) stay at 3/4 of it and leave room
+    // for the screen
+    if FClient.ViaRelay and (FClient.RelaySpeedLimit > 0) then
+      FChannel.RateLimit := FClient.RelaySpeedLimit * 1000 div 8 * 3 div 4
+    else
+      FChannel.RateLimit := 0;
     for P in FChannel.Poll do
       Send(P);
     if not FIsViewer and FAllowed then
