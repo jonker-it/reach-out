@@ -2448,13 +2448,14 @@ end;
 constructor TPortMapper.Create(const ARef: IInterface; const ALocalIP: string;
   APort: Word);
 begin
-  inherited Create(True);
+  // Not suspended: AfterConstruction starts the thread once this constructor
+  // has set the fields (Start in here as well raised "Cannot call Start")
+  inherited Create(False);
   FreeOnTerminate := True;
   FRef := ARef;
   FState := TPortMapState(ARef as TObject);
   FLocalIP := ALocalIP;
   FPort := APort;
-  Start;
 end;
 
 procedure TPortMapper.Note(const AText: string);
@@ -3038,8 +3039,13 @@ begin
       Exit;
     S := TPortMapState.Create;
     FMapRef := S;
-    FMapState := S;
-    TPortMapper.Create(FMapRef, FLocalIP, LocalPort);
+    FMapState := S;  // stays set: a failed start is not retried every tick
+    try
+      TPortMapper.Create(FMapRef, FLocalIP, LocalPort);
+    except
+      on E: Exception do
+        Log('Router: could not start the port mapper: ' + E.Message);
+    end;
     Exit;
   end;
   S := TPortMapState(FMapState);
