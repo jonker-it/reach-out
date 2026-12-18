@@ -211,6 +211,12 @@ Added
   the line under the bar says "Admin". Its hint explains what it does. A
   helped PC with an older Reach Out keeps the button, as before.
 Fixed
+- Direct links when the Reach Out Relay server runs on the same network as
+  one of the PCs (for example at home behind the same router): the server
+  gave the other PC this PC's private address, so sessions always went
+  through the server. Reach Out now asks a public STUN server for its
+  public address and tells the server, which passes that on instead. Needs
+  this Reach Out on the PC next to the server and the new relay.
 - The relay could use a whole CPU core while idle: a TCP connection with
   half a frame (or half a web request) in its buffer was handled again at
   once, over and over, without waiting for the rest.

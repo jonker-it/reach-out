@@ -1256,3 +1256,27 @@ files) is unchanged on the wire except for one optional addition:
 - Free relay (`RELAYSPEED` received and the link goes through the relay): the
   channel paces itself to 3/4 of that speed, because the relay drops what goes
   over it and the screen needs the rest.
+
+## Relay on the same network as a PC: public address by STUN (2026-12-18)
+
+A relay that runs on the same network as a PC (for example at home behind the
+same router) sees that PC from a private address such as 192.168.x.x, and
+used to hand exactly that to the partner in `PEER`. A partner outside cannot
+reach it, so the session always went through the relay.
+
+- Client: Reach Out sends a STUN Binding Request (RFC 5389, no attributes)
+  from its own UDP socket to `stun.l.google.com:19302` and
+  `stun.cloudflare.com:3478` (names looked up on a thread), every 30 s until
+  one answers, then every 5 minutes. It reads XOR-MAPPED-ADDRESS (or
+  MAPPED-ADDRESS) and logs "Public address of this PC (STUN): a.b.c.d:port".
+  Not while on the TCP fallback.
+- `HELLO` gets field 8: `HELLO <id> <localip> <localport> <key> <relay address>
+  <unattended> <public ip:port | ->`. A new address is sent at once with an
+  extra HELLO. Older relays ignore the field.
+- Relay: keeps that address when it is a valid public IPv4 address. When it
+  builds `PEER` for a PC it sees from a private address (10/8, 172.16/12,
+  192.168/16, 127/8, 169.254/16, 100.64/10) for a partner it sees from a
+  public address, it gives the STUN address and port instead (the local
+  address field stays as it was). Both on private addresses (same network as
+  the relay): unchanged. The relay logs "... is on this server's network:
+  ... gets its public address ...".

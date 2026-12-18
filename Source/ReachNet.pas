@@ -146,6 +146,14 @@ type
     FPrimaryProbe: UInt64;   // last handshake sent to it to see whether it is back
     FPrimaryBack: Boolean;   // it answered: go back when no session runs
     FPunchStart: UInt64;     // PEER came: for the LINK report
+    // This PC's public address as STUN servers see the Reach Out socket, sent
+    // in HELLO: a relay on this PC's own network sees a private address,
+    // which a PC outside cannot reach
+    FStunRef: IInterface;    // keeps FStunLookup alive for its thread
+    FStunLookup: TObject;    // TStunLookup: the servers' addresses
+    FStunTid: TBytes;        // transaction ID of the requests sent last
+    FStunNext: UInt64;       // when to ask again
+    FPublicAddr: string;     // "a.b.c.d:port", '' = not known
     // Free version: a session between two free licenses ends at FLimitEnd
     FLimitEnd: UInt64;       // 0 = no time limit (relay message LIMIT <seconds>)
     FServerFull: Boolean;    // ERR PC_LIMIT: the free server let this PC not in (told once)
@@ -173,6 +181,8 @@ type
     procedure ProcessPacket(const AData: TBytes; const AIP: string; APort: Word);
     procedure Tick(Sender: TObject);
     procedure PunchTimer(Sender: TObject);
+    procedure StunTick;
+    function HandleStun(const AData: TBytes): Boolean;
     procedure PingTimer(Sender: TObject);
     procedure SendRaw(const AIP: string; APort: Word; const AData: TBytes);
     procedure SendRelay(const AText: string);
@@ -378,8 +388,20 @@ const
   PeerTakeoverMs = 12000;   // a new partner may replace one that is this quiet
   PartnerGoneQuietMs = 5000;  // PARTNER GONE counts once the link is this quiet
   TcpDropQueued = 2 * 1024 * 1024;  // a slow TCP link drops screen data beyond this
+  // STUN (RFC 5389): this PC's public address for the relay (HELLO field 8)
+  StunServerList: array[0..1] of string = ('stun.l.google.com:19302',
+    'stun.cloudflare.com:3478');
+  StunRefreshMs = 5 * 60 * 1000;  // ask again this often (the address may change)
+  StunRetryMs = 30 * 1000;        // no answer yet: ask again after this
 
 type
+  /// STUN server names looked up on a thread, so the window never waits for DNS
+  TStunLookup = class(TInterfacedObject)
+  public
+    Addrs: TArray<string>;   // "ip:port"
+    Done: Boolean;
+  end;
+
   /// The connection to the relay over TCP (the fallback when UDP is blocked).
   /// Its own thread connects, writes what is queued and reads frames (2-byte
   /// length + one packet), which go into the client's receive queue as if
@@ -1528,6 +1550,7 @@ begin
   end;
   if FRelayIP = '' then
     Exit;
+  StunTick;
   // On a backup server: back to the first one once it answers again, when
   // no session is running
   if FHostIndex > 0 then
@@ -1640,8 +1663,11 @@ procedure TReachClient.SendHello;
 begin
   FLastHello := Ticks;
   // The relay passes our partner-link public key on to whoever connects to us
-  SendRelay(Format('HELLO %s %s %d %s %s %d', [FMyID, FLocalIP, LocalPort,
-    BytesToHex(FPeerKey.PublicKey), FRelayIP, Ord(FUnattended)]));
+  // Field 8 (2026-12-18): our public address as STUN sees it, '-' = unknown;
+  // an older relay ignores it
+  SendRelay(Format('HELLO %s %s %d %s %s %d %s', [FMyID, FLocalIP, LocalPort,
+    BytesToHex(FPeerKey.PublicKey), FRelayIP, Ord(FUnattended),
+    IfThen(FPublicAddr = '', '-', FPublicAddr)]));
   // Sign-in screen support (ReachLogon): never lets the HELLO fail
   if Assigned(GHelloHook) then
     try
@@ -2226,6 +2252,148 @@ begin
     SendPeerTo('', 0, 'PUNCH ' + FMyID);
 end;
 
+procedure TReachClient.StunTick;
+var
+  Ref: IInterface;
+  Lookup: TStunLookup;
+  Req: TBytes;
+  Addr: string;
+  I: Integer;
+begin
+  // Only on UDP: over the TCP fallback the partner goes through the relay anyway
+  if (FTcp <> nil) or (Ticks < FStunNext) then
+    Exit;
+  if FStunLookup = nil then
+  begin
+    // Look the servers up on a thread; the next ticks send the requests
+    Lookup := TStunLookup.Create;
+    Ref := Lookup;
+    FStunRef := Ref;
+    FStunLookup := Lookup;
+    TThread.CreateAnonymousThread(
+      procedure
+      var
+        Keep: IInterface;
+        L: TStunLookup;
+        Found: TArray<string>;
+        S, Host, IP: string;
+      begin
+        Keep := Ref;  // alive while this thread runs, even if the client is gone
+        L := TStunLookup(Keep as TObject);
+        for S in StunServerList do
+        begin
+          Host := Copy(S, 1, Pos(':', S) - 1);
+          try
+            IP := GStack.ResolveHost(Host, Id_IPv4);
+            if IP <> '' then
+              Found := Found + [IP + Copy(S, Pos(':', S), 10)];
+          except
+            // that server cannot be found; the other may
+          end;
+        end;
+        L.Addrs := Found;
+        MemoryBarrier;
+        L.Done := True;
+      end).Start;
+    FStunNext := Ticks + 2000;  // check again in a moment
+    Exit;
+  end;
+  Lookup := TStunLookup(FStunLookup);
+  if not Lookup.Done then
+  begin
+    FStunNext := Ticks + 1000;
+    Exit;
+  end;
+  if Length(Lookup.Addrs) = 0 then
+  begin
+    // No DNS for them (offline?): look them up again later
+    FStunLookup := nil;
+    FStunRef := nil;
+    FStunNext := Ticks + StunRetryMs;
+    Exit;
+  end;
+  // Binding request, no attributes, a fresh transaction ID; from the same
+  // socket as everything else, so the address is the one partners see
+  FStunTid := RandomBytes(12);
+  SetLength(Req, 20);
+  FillChar(Req[0], 20, 0);
+  Req[1] := $01;
+  Req[4] := $21; Req[5] := $12; Req[6] := $A4; Req[7] := $42;  // magic cookie
+  Move(FStunTid[0], Req[8], 12);
+  for Addr in Lookup.Addrs do
+  begin
+    I := Pos(':', Addr);
+    try
+      SendRaw(Copy(Addr, 1, I - 1), StrToIntDef(Copy(Addr, I + 1, 6), 3478), Req);
+    except
+      // best effort
+    end;
+  end;
+  if FPublicAddr = '' then
+    FStunNext := Ticks + StunRetryMs
+  else
+    FStunNext := Ticks + StunRefreshMs;
+  // Look the names up again now and then (their addresses can change)
+  if FPublicAddr <> '' then
+  begin
+    FStunLookup := nil;
+    FStunRef := nil;
+  end;
+end;
+
+function TReachClient.HandleStun(const AData: TBytes): Boolean;
+var
+  N, P, AttrType, AttrLen, I: Integer;
+  MPort: Word;
+  A: array[0..3] of Byte;
+  Xor_: Boolean;
+  Addr: string;
+begin
+  // A Binding Success Response with our transaction ID
+  N := Length(AData);
+  Result := (N >= 20) and (AData[0] = $01) and (AData[1] = $01) and
+    (AData[4] = $21) and (AData[5] = $12) and (AData[6] = $A4) and (AData[7] = $42) and
+    (Length(FStunTid) = 12) and CompareMem(@AData[8], @FStunTid[0], 12);
+  if not Result then
+    Exit;
+  Addr := '';
+  P := 20;
+  while P + 4 <= N do
+  begin
+    AttrType := (AData[P] shl 8) or AData[P + 1];
+    AttrLen := (AData[P + 2] shl 8) or AData[P + 3];
+    if P + 4 + AttrLen > N then
+      Break;
+    Xor_ := AttrType = $0020;
+    if ((AttrType = $0001) or Xor_) and (AttrLen >= 8) and (AData[P + 5] = $01) then
+    begin
+      MPort := (AData[P + 6] shl 8) or AData[P + 7];
+      for I := 0 to 3 do
+        A[I] := AData[P + 8 + I];
+      if Xor_ then
+      begin
+        MPort := MPort xor $2112;
+        A[0] := A[0] xor $21;
+        A[1] := A[1] xor $12;
+        A[2] := A[2] xor $A4;
+        A[3] := A[3] xor $42;
+      end;
+      Addr := Format('%d.%d.%d.%d:%d', [A[0], A[1], A[2], A[3], MPort]);
+      if Xor_ then
+        Break;  // the XOR one is preferred
+    end;
+    Inc(P, 4 + ((AttrLen + 3) and not 3));
+  end;
+  if (Addr = '') or (Addr = FPublicAddr) then
+    Exit;
+  FPublicAddr := Addr;
+  FStunNext := Ticks + StunRefreshMs;
+  Log('Public address of this PC (STUN): ' + Addr);
+  // Tell the relay now, not at the next HELLO
+  if FRelay <> nil then
+    SendHello;
+end;
+
 procedure TReachClient.LockPeer(const AIP: string; APort: Word);
 begin
   if FState <> rsPunching then
@@ -2468,6 +2636,9 @@ procedure TReachClient.ProcessPacket(const AData: TBytes; const AIP: string;
   APort: Word);
 begin
   if Length(AData) = 0 then
+    Exit;
+  // A STUN server's answer: our public address (never an encrypted packet)
+  if HandleStun(AData) then
     Exit;
   // On a backup server: the first server answered the probe (ProbePrimary)
   if (FHostIndex > 0) and (FPrimaryIP <> '') and (AIP = FPrimaryIP) and
