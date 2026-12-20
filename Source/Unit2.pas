@@ -1491,7 +1491,7 @@ begin
   ClientLog(nil, 'Update: Install now clicked');
   if FUpdater = nil then
     Exit;
-  if not TUpdater(FUpdater).Ready then
+  if not TUpdater(FUpdater).Ready and (TUpdater(FUpdater).ReadyBuild = 0) then
   begin
     ClientLog(nil, 'Update: nothing ready to install: ' + TUpdater(FUpdater).StatusText);
     ReachMessageDlg('There is no checked new version to install yet.' + sLineBreak +
@@ -1505,16 +1505,25 @@ begin
       'Reach Out install it by itself afterwards).', mtInformation, [mbOK], 0);
     Exit;
   end;
-  // In Program Files this asks Windows for administrator rights once, instead
-  // of waiting for the support service
-  if TUpdater(FUpdater).InstallElevated(RestartParams) then
-  begin
-    FReallyExit := True;
-    Close;
-  end
+  // In Program Files the support service puts it in place (no Windows
+  // prompt); administrator rights only without it
+  case TUpdater(FUpdater).InstallNow(RestartParams) of
+    inRestart:
+      begin
+        FReallyExit := True;
+        Close;
+      end;
+    inService:
+      // UpdateTick restarts on the new build once the service has put it in
+      // place, as with the automatic route
+      ReachMessageDlg(Format('The Reach Out service is installing build %d now. ' +
+        'Reach Out closes and starts again on the new version by itself in a ' +
+        'minute.', [TUpdater(FUpdater).ReadyBuild]), mtInformation, [mbOK], 0);
   else
-    ReachMessageDlg('The new version could not be installed now; Reach.log says why.',
-      mtWarning, [mbOK], 0);
+    ReachMessageDlg('The new version could not be installed:' + sLineBreak +
+      sLineBreak + TUpdater(FUpdater).LastError + sLineBreak + sLineBreak +
+      'Reach.log has the details.', mtWarning, [mbOK], 0);
+  end;
 end;
 
 procedure TForm2.SaveSetting(const AName, AValue: string);

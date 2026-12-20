@@ -116,6 +116,7 @@ type
     FHomeState: TWindowState;
     FFsBar: TPanel;
     FFsBarBtn: TBarButton;
+    FFsFps: TPaintBox;       // live frames per second on the full screen bar
     FFsTimer: TTimer;
     FFsSeen: UInt64;         // last time the mouse was at the top or on the bar
     // Gaming mode (Gaming button): raw mouse and keyboard, pointer lock
@@ -191,6 +192,8 @@ type
     procedure BarPaint(Sender: TObject);
     procedure FpsTick(Sender: TObject);
     function FpsRect: TRect;
+    procedure FpsLook(out AText: string; out AInk, ABack: TColor);
+    procedure FsFpsPaint(Sender: TObject);
     function BarLayerColor: TColor;
     function BarHeight: Integer;
     function AfterDialog: Boolean;
@@ -586,8 +589,9 @@ begin
   FPanTimer.Interval := 25;
   FPanTimer.OnTimer := PanTick;
 
-  // Full screen: a small bar at the top centre, shown while the mouse is at
-  // the top edge of the screen, with the way back to the window
+  // Full screen: a slim bar at the top centre with the way back to the window
+  // and the live frames per second. It stays on show; only in gaming mode it
+  // hides and comes back while the mouse is at the top edge of the screen
   FFsBar := TPanel.Create(Self);
   FFsBar.Parent := Self;
   FFsBar.Align := alNone;
@@ -605,7 +609,7 @@ begin
   FFsBarBtn.ShowHint := True;
   FFsBarBtn.OnClick := FsBarToggleClick;
   FFsBarBtn.FitWidth;
-  FFsBarBtn.SetBounds(6, 4, FFsBarBtn.Width, 28);
+  FFsBarBtn.SetBounds(4, 2, FFsBarBtn.Width, 24);
   with TBarButton.Create(Self) do
   begin
     Parent := FFsBar;
@@ -615,8 +619,12 @@ begin
     ShowHint := True;
     OnClick := FullClick;
     FitWidth;
-    SetBounds(FFsBarBtn.Left + FFsBarBtn.Width + 4, 4, Width, 28);
-    FFsBar.SetBounds(0, 0, Left + Width + 6, 36);
+    SetBounds(FFsBarBtn.Left + FFsBarBtn.Width + 2, 2, Width, 24);
+    FFsFps := TPaintBox.Create(Self);
+    FFsFps.Parent := FFsBar;
+    FFsFps.SetBounds(Left + Width + 4, 2, 64, 24);
+    FFsFps.OnPaint := FsFpsPaint;
+    FFsBar.SetBounds(0, 0, FFsFps.Left + FFsFps.Width + 6, 28);
   end;
   FFsTimer := TTimer.Create(Self);
   FFsTimer.Enabled := False;
@@ -791,57 +799,7 @@ begin
   // Frames per second: a small tinted badge (green smooth, amber slow, red
   // very slow, grey until the first picture)
   Inc(X, 14);
-  if FFps < 0 then
-    S := '- FPS'
-  else
-    S := IntToStr(FFps) + ' FPS';
-  if FFps < 0 then
-  begin
-    Ink := UiMutedColor;
-    if GDark then
-      Back := $00383838
-    else
-      Back := $00E6E3E0;
-  end
-  else if FFps >= 20 then
-  begin
-    if GDark then
-    begin
-      Ink := $005FCB6C;
-      Back := $00283A28;
-    end
-    else
-    begin
-      Ink := $000F7B0F;
-      Back := $00DDF6DF;
-    end;
-  end
-  else if FFps >= 8 then
-  begin
-    if GDark then
-    begin
-      Ink := $0040C8F5;
-      Back := $00203540;
-    end
-    else
-    begin
-      Ink := $00005D9D;
-      Back := $00CEF4FF;
-    end;
-  end
-  else
-  begin
-    if GDark then
-    begin
-      Ink := $00A499FF;
-      Back := $00302830;
-    end
-    else
-    begin
-      Ink := $001C2BC4;
-      Back := $00E9E4FD;
-    end;
-  end;
+  FpsLook(S, Ink, Back);
   Cv.Font.Name := 'Segoe UI Semibold';
   Cv.Font.Height := -11;
   W := Cv.TextWidth(S) + 14;
@@ -887,6 +845,93 @@ begin
   Cv.Brush.Style := bsSolid;
 end;
 
+procedure TViewerForm.FpsLook(out AText: string; out AInk, ABack: TColor);
+begin
+  // The frames per second badge: green smooth, amber slow, red very slow,
+  // grey until the first picture
+  if FFps < 0 then
+    AText := '- FPS'
+  else
+    AText := IntToStr(FFps) + ' FPS';
+  if FFps < 0 then
+  begin
+    AInk := UiMutedColor;
+    if GDark then
+      ABack := $00383838
+    else
+      ABack := $00E6E3E0;
+  end
+  else if FFps >= 20 then
+  begin
+    if GDark then
+    begin
+      AInk := $005FCB6C;
+      ABack := $00283A28;
+    end
+    else
+    begin
+      AInk := $000F7B0F;
+      ABack := $00DDF6DF;
+    end;
+  end
+  else if FFps >= 8 then
+  begin
+    if GDark then
+    begin
+      AInk := $0040C8F5;
+      ABack := $00203540;
+    end
+    else
+    begin
+      AInk := $00005D9D;
+      ABack := $00CEF4FF;
+    end;
+  end
+  else
+  begin
+    if GDark then
+    begin
+      AInk := $00A499FF;
+      ABack := $00302830;
+    end
+    else
+    begin
+      AInk := $001C2BC4;
+      ABack := $00E9E4FD;
+    end;
+  end;
+end;
+
+procedure TViewerForm.FsFpsPaint(Sender: TObject);
+var
+  Cv: TCanvas;
+  R: TRect;
+  S: string;
+  Ink, Back: TColor;
+begin
+  // The badge on the full screen bar, the same as on the session bar
+  Cv := FFsFps.Canvas;
+  R := FFsFps.ClientRect;
+  Cv.Brush.Style := bsSolid;
+  Cv.Brush.Color := FFsBar.Color;
+  Cv.FillRect(R);
+  FpsLook(S, Ink, Back);
+  R.Inflate(0, -2);
+  Cv.Brush.Color := Back;
+  Cv.Pen.Style := psSolid;
+  Cv.Pen.Width := 1;
+  Cv.Pen.Color := Back;
+  Cv.RoundRect(R.Left, R.Top, R.Right, R.Bottom, 8, 8);
+  Cv.Brush.Style := bsClear;
+  Cv.Font.Name := 'Segoe UI Semibold';
+  Cv.Font.Height := -11;
+  Cv.Font.Style := [];
+  Cv.Font.Color := Ink;
+  DrawText(Cv.Handle, PChar(S), -1, R, DT_CENTER or DT_VCENTER or DT_SINGLELINE or
+    DT_NOPREFIX);
+  Cv.Brush.Style := bsSolid;
+end;
+
 function TViewerForm.FpsRect: TRect;
 begin
   // The whole info line (the badge, the size and the session time change)
@@ -910,6 +955,8 @@ begin
     R := FpsRect;
     InvalidateRect(FBar.Handle, @R, False);
   end;
+  if (FFsFps <> nil) and FFsBar.Visible then
+    FFsFps.Invalidate;
 end;
 
 procedure TViewerForm.SetSessionInfo(const ATitle, ASub: string);
@@ -1300,7 +1347,10 @@ begin
   P := ScreenToClient(Mouse.CursorPos);
   R := FFsBar.BoundsRect;
   R.Inflate(12, 12);
-  Near := ((P.Y >= 0) and (P.Y <= BarHeight + 3) and (P.X >= 0) and (P.X < ClientWidth)) or
+  // Outside gaming mode the bar always shows; in gaming mode only while the
+  // mouse is at the top edge or on the bar (it would cover the game)
+  Near := (not FGameOn) or
+    ((P.Y >= 0) and (P.Y <= BarHeight + 3) and (P.X >= 0) and (P.X < ClientWidth)) or
     (FFsBar.Visible and PtInRect(R, P));
   if Near then
   begin

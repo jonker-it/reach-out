@@ -35,6 +35,10 @@ uses
 type
   TUpdateLog = reference to procedure(const AText: string);
 
+  /// What Install now did: the new build runs next (quit now), the support
+  /// service puts it in place (it restarts by itself), or it failed (LastError)
+  TInstallNow = (inRestart, inService, inFailed);
+
   IUpdaterAlive = interface
     function IsAlive: Boolean;
     procedure Kill;
@@ -59,7 +63,9 @@ type
     FLastResult: string;     // what it found, in words
     FAlive: IUpdaterAlive;   // tells the background work this object still exists
     FLog: TUpdateLog;
+    FLastError: string;      // why the last install attempt failed, in words
     procedure Log(const AText: string);
+    procedure Fail(const AText: string);
     procedure StartCheck;
     function StartNewCopy(const AExe, ADir, AParams: string): Boolean;
   public
@@ -83,6 +89,14 @@ type
     /// to put itself in place, then the new Reach Out is started. True when
     /// this Reach Out must quit now. Does not wait for the support service.
     function InstallElevated(const AParams: string): Boolean;
+    /// Settings > Updates > Install now. In Program Files the support service
+    /// is asked first (no Windows prompt, which nobody may be there to answer
+    /// in a help session); the administrator prompt only without the service
+    /// or when the service did not manage. Also tries again after an earlier
+    /// attempt gave up. On inFailed, LastError says why.
+    function InstallNow(const AParams: string): TInstallNow;
+    /// Why the last install attempt failed ('' = it did not).
+    property LastError: string read FLastError;
     property OwnBuild: Integer read FOwnBuild;
     property ReadyBuild: Integer read FReadyBuild;
     /// Automatic installing is part of Pro and Corporate: the main window sets
@@ -143,6 +157,15 @@ const
   CheckEveryMs = 3 * 60 * 60 * 1000;  // then every 3 hours
   RetryMs = 30 * 60 * 1000;           // after a failed check or download
   MaxExeSize = 64 * 1024 * 1024;
+  // Install now after the service was asked: give it this long before the
+  // administrator prompt is used instead
+  ServiceTryMs = 2 * 60 * 1000;
+
+/// A Windows error in words, with its number
+function WinError(ACode: DWORD): string;
+begin
+  Result := Format('%s (Windows error %d)', [Trim(SysErrorMessage(ACode)), ACode]);
+end;
 
 type
   TUpdaterAlive = class(TInterfacedObject, IUpdaterAlive)
@@ -345,6 +368,12 @@ begin
     FLog('Update: ' + AText);
 end;
 
+procedure TUpdater.Fail(const AText: string);
+begin
+  FLastError := AText;
+  Log(AText);
+end;
+
 function TUpdater.Ready: Boolean;
 begin
   Result := FEnabled and not FGaveUp and (FReadyFile <> '') and FileExists(FReadyFile);
@@ -505,6 +534,7 @@ end;
 function TUpdater.Install(const AParams: string): Boolean;
 var
   Exe, Dir, NewExe, OldExe, Config: string;
+  Code: DWORD;
 begin
   Result := False;
   if not Ready then
@@ -547,8 +577,8 @@ begin
     if TThread.GetTickCount64 - FHandedAt > ServiceWaitMs then
     begin
       FGaveUp := True;
-      Log('build ' + IntToStr(FReadyBuild) + ': the service did not install it; ' +
-        'ReachService.log in C:\ProgramData\Reach says why');
+      Fail('build ' + IntToStr(FReadyBuild) + ': the Reach Out service did not install ' +
+        'it; ReachService.log in C:\ProgramData\Reach says why');
     end;
     Exit;
   end;
@@ -565,18 +595,21 @@ begin
     if FileExists(OldExe) and not DeleteFile(OldExe) then
       OldExe := Dir + Format('Reach.old%d.exe', [GetTickCount]);
     if not RenameFile(Exe, OldExe) then
-      raise Exception.Create(SysErrorMessage(GetLastError));
+      raise Exception.Create('Reach.exe could not be renamed: ' + WinError(GetLastError));
     if not RenameFile(NewExe, Exe) then
     begin
+      Code := GetLastError;
       RenameFile(OldExe, Exe);  // put the running one back
-      raise Exception.Create(SysErrorMessage(GetLastError));
+      raise Exception.Create('the new Reach.exe could not be put in place: ' +
+        WinError(Code));
     end;
   except
     on E: Exception do
     begin
       DeleteFile(NewExe);
       FGaveUp := True;
-      Log('could not install build ' + IntToStr(FReadyBuild) + ': ' + E.Message);
+      Fail('could not install build ' + IntToStr(FReadyBuild) + ' in ' + Dir + ': ' +
+        E.Message);
       Exit;
     end;
   end;
@@ -615,8 +648,13 @@ begin
   Info.nShow := SW_HIDE;
   if not ShellExecuteEx(@Info) or (Info.hProcess = 0) then
   begin
-    Log('build ' + IntToStr(FReadyBuild) + ' not installed: no administrator rights ' +
-      '(the Windows prompt was cancelled)');
+    Code := GetLastError;
+    if Code = ERROR_CANCELLED then
+      Fail('build ' + IntToStr(FReadyBuild) + ' not installed: the Windows administrator ' +
+        'prompt was cancelled or not answered')
+    else
+      Fail('build ' + IntToStr(FReadyBuild) + ' not installed: the new Reach.exe could ' +
+        'not be started as administrator: ' + WinError(Code));
     Exit;
   end;
   try
@@ -629,8 +667,16 @@ begin
   end;
   if (Code <> 0) or (OwnBuildNumber < FReadyBuild) then
   begin
-    Log(Format('build %d could not be put in place in %s (code %d)',
-      [FReadyBuild, Dir, Code]));
+    if Code = STILL_ACTIVE then
+      Fail(Format('build %d was not put in place in %s within a minute',
+        [FReadyBuild, Dir]))
+    else if Code > 1 then
+      // /applyupdate exits with the Windows error that stopped it
+      Fail(Format('build %d could not be put in place in %s: %s',
+        [FReadyBuild, Dir, WinError(Code)]))
+    else
+      Fail(Format('build %d could not be put in place in %s (code %d)',
+        [FReadyBuild, Dir, Code]));
     Exit;
   end;
   try
@@ -643,13 +689,73 @@ begin
   Result := StartNewCopy(Exe, Dir, AParams);
 end;
 
+function TUpdater.InstallNow(const AParams: string): TInstallNow;
+var
+  Dir: string;
+begin
+  Result := inFailed;
+  FLastError := '';
+  // A click is a new try, also after an earlier attempt gave up
+  if not FEnabled or (FReadyFile = '') or not FileExists(FReadyFile) then
+  begin
+    FLastError := 'no checked new version is waiting';
+    Exit;
+  end;
+  FGaveUp := False;
+  Dir := ExeDir;
+  if CanWriteHere(Dir) then
+  begin
+    if Install(AParams) then
+      Result := inRestart;
+    Exit;
+  end;
+  if OwnBuildNumber >= FReadyBuild then
+  begin
+    // Already in place (the service did it): start it
+    if StartNewCopy(GExePath, Dir, AParams) then
+      Result := inRestart
+    else
+      FLastError := 'the new Reach Out did not start';
+    Exit;
+  end;
+  // Program Files: the support service, without a Windows prompt
+  if FHanded and (TThread.GetTickCount64 - FHandedAt < ServiceTryMs) then
+    Exit(inService);  // asked a moment ago: it is on it
+  if not FHanded and ReachServiceRunning and RequestServiceUpdate then
+  begin
+    FHanded := True;
+    FHandedAt := TThread.GetTickCount64;
+    Log('build ' + IntToStr(FReadyBuild) + ': Install now; the Reach Support Agent ' +
+      'service installs it in ' + Dir);
+    Exit(inService);
+  end;
+  // No service, or it did not manage: administrator rights (one prompt)
+  if FHanded then
+    Log('build ' + IntToStr(FReadyBuild) + ': the service has not installed it; ' +
+      'asking for administrator rights instead');
+  if InstallElevated(AParams) then
+    Exit(inRestart);
+  // Prompt cancelled or failed: the service once more, if it can be asked now
+  if not FHanded and RequestServiceUpdate then
+  begin
+    FHanded := True;
+    FHandedAt := TThread.GetTickCount64;
+    Log('build ' + IntToStr(FReadyBuild) + ': handed to the Reach Support Agent ' +
+      'service after all');
+    FLastError := '';
+    Exit(inService);
+  end;
+end;
+
 function HandleApplyUpdate: Boolean;
 var
   I: Integer;
   Target, Dir, NewExe, OldExe, Config: string;
   Tries: Integer;
+  Err: DWORD;
 begin
   Result := False;
+  Err := 0;
   Target := '';
   for I := 1 to ParamCount - 1 do
     if SameText(ParamStr(I), '/applyupdate') then
@@ -683,17 +789,29 @@ begin
     begin
       Inc(Tries);
       if Tries > 20 then
-        raise Exception.Create(SysErrorMessage(GetLastError));
+      begin
+        Err := GetLastError;
+        raise Exception.Create(SysErrorMessage(Err));
+      end;
       Sleep(250);
     end;
     if not RenameFile(NewExe, Target) then
     begin
+      Err := GetLastError;
       RenameFile(OldExe, Target);  // put the old one back
-      raise Exception.Create(SysErrorMessage(GetLastError));
+      raise Exception.Create(SysErrorMessage(Err));
     end;
     ExitCode := 0;
   except
-    DeleteFile(NewExe);
+    on E: Exception do
+    begin
+      DeleteFile(NewExe);
+      // The Windows error for the Reach Out that asked (InstallElevated)
+      if (Err = 0) and (E is EOSError) then
+        Err := EOSError(E).ErrorCode;
+      if Err > 1 then
+        ExitCode := Err;
+    end;
   end;
 end;
 

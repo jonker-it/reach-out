@@ -220,6 +220,15 @@ Added
   the line under the bar says "Admin". Its hint explains what it does. A
   helped PC with an older Reach Out keeps the button, as before.
 Fixed
+- Install now could fail with an unclear error, for example when nobody could
+  answer the Windows admin prompt; it now installs through the Reach Out
+  service and says why if it still fails.
+- File transfers were held back by needless resends; they are now much faster
+  on a direct link.
+- Turning on gaming mode could show 'Cannot call Start on a running or
+  suspended thread'.
+- The setup now lets Reach Out through Windows Firewall, so direct links
+  also work when the other PC's router changes ports (symmetric NAT).
 - Direct links when the Reach Out Relay server runs on the same network as
   one of the PCs (for example at home behind the same router): the server
   gave the other PC this PC's private address, so sessions always went
@@ -254,6 +263,14 @@ Fixed
   helped PC needs this version.
 
 Changed
+- Full screen: the small bar at the top (Tool bar, Back to window) now
+  stays on show instead of hiding after two seconds, is slimmer, and shows
+  the live frames per second (the same coloured badge as the session bar).
+  In gaming mode it still hides and comes back at the top edge, so it does
+  not cover the game.
+- The setup asks no questions anymore: it always makes a desktop icon,
+  closes a running Reach Out by itself and starts Reach Out when it is
+  done.
 - Faster file transfer: files, copied pictures and long chat texts no longer
   wait for a fixed small number of pieces to be confirmed. The amount on its
   way grows with the link, confirmations go out at once, and after a lost

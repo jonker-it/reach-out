@@ -92,6 +92,8 @@ type
     FChannel: TMsgChannel;
     FTools: TSessionTools;
     FChanTimer: TTimer;
+    FChanStatAt: UInt64;     // last [chan] line in the log
+    FChanStatBytes, FChanStatIn: Int64;
     // H.264 video instead of picture tiles, when both PCs can (ReachMF)
     FVideoWanted: Boolean;   // host: the helper's PC can show H.264
     FVideoFailed: Boolean;   // host: no encoder here; stay with tiles
@@ -172,6 +174,7 @@ type
     procedure Send(const AData: TIdBytes);
     procedure ClientData(Sender: TObject; const AData: TIdBytes);
     procedure ClientPathChanged(Sender: TObject);
+    procedure ChanStats;
     procedure HostData(const AData: TIdBytes);
     procedure HostReplay(const AEvent: TInputEvent);
     procedure ViewerData(const AData: TIdBytes);
@@ -454,11 +457,13 @@ type
 
 constructor TGamePacer.Create(AOnTick: TNotifyEvent);
 begin
-  inherited Create(True);
+  // Not suspended: AfterConstruction starts the thread once this constructor
+  // has set the fields (Start in here as well raised "Cannot call Start on a
+  // running or suspended thread" and left gaming mode half on)
+  inherited Create(False);
   FOnTick := AOnTick;
   FWnd := AllocateHWnd(WndProc);
   Priority := tpHigher;
-  Start;
 end;
 
 destructor TGamePacer.Destroy;
@@ -916,6 +921,31 @@ begin
   if RdpSessionDisconnected then
     P[3] := 2;
   Send(P);
+end;
+
+procedure TReachSession.ChanStats;
+var
+  Now_: UInt64;
+  Secs: Double;
+begin
+  // Every 2 s while messages (files) move: speed and how the channel copes
+  Now_ := TThread.GetTickCount64;
+  if Now_ - FChanStatAt < 2000 then
+    Exit;
+  Secs := (Now_ - FChanStatAt) / 1000;
+  if (FChanStatAt <> 0) and ((FChannel.StatBytesOut - FChanStatBytes > 20000) or
+     (FChannel.StatMsgsIn - FChanStatIn > 20)) then
+    DiagLog(Format('[chan] out=%d KB/s in=%d msg/s window=%d backlog=%d srtt=%d ms ' +
+      'rto=%d ms resends timeout=%d fast=%d spurious=%d dup-in=%d rate-limit=%d %s',
+      [Round((FChannel.StatBytesOut - FChanStatBytes) / 1024 / Secs),
+       Round((FChannel.StatMsgsIn - FChanStatIn) / Secs), FChannel.Window,
+       FChannel.Backlog, FChannel.SrttMs, FChannel.RtoMs,
+       FChannel.StatResendTimeout, FChannel.StatResendFast,
+       FChannel.StatSpurious, FChannel.StatDupIn,
+       FChannel.RateLimit, IfThen(FClient.ViaRelay, 'relay', 'direct')]));
+  FChanStatAt := Now_;
+  FChanStatBytes := FChannel.StatBytesOut;
+  FChanStatIn := FChannel.StatMsgsIn;
 end;
 
 procedure TReachSession.ClientPathChanged(Sender: TObject);
@@ -2270,6 +2300,7 @@ begin
       FChannel.RateLimit := 0;
     for P in FChannel.Poll do
       Send(P);
+    ChanStats;
     if not FIsViewer and FAllowed then
       SendAudio;
   except

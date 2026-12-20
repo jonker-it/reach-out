@@ -1246,13 +1246,25 @@ files) is unchanged on the wire except for one optional addition:
   4 messages, after a message ahead of a gap, after a resend it already had,
   and while it fills a gap. Its timer still acknowledges whatever is left.
 - Sender (no wire change): window of 4 to 256 messages (starts at 32, slow
-  start, halved once per loss, back to 32 after a quiet second); resend time
-  = smoothed round trip + 4 x its variation + 20 ms (60-2000 ms, doubled on a
-  timeout, 300 ms until measured); a message is sent again at once when a
-  message 3 or more further on was reported in the bitmap; messages in the
-  bitmap are not sent again. Sending starts as soon as an acknowledgement
+  start, back to 32 after a quiet second); resend time = smoothed round trip
+  + 4 x its variation + 20 ms (250-2000 ms, 300 ms until measured, doubled
+  when the same message times out again); a message is sent again at once
+  when a message 3 or more further on was reported in the bitmap; messages in
+  the bitmap are not sent again. Sending starts as soon as an acknowledgement
   makes room. Keep at most 256 messages ahead of a gap on the receiving side
   (512 in Reach Out).
+- Since build 79 (2026-12-18, no wire change): the round trip is measured
+  with the performance counter (milliseconds with fractions; `GetTickCount64`
+  moves in ~16 ms steps and gave 0 ms on fast links), and the resend time is
+  at least 250 ms (was 60 ms): both PCs handle packets on their main thread,
+  which video decoding or gaming mode can hold up, and late acknowledgements
+  were taken for losses. The window shrinks at most once per recovery period
+  (not again until a message sent after the cut is acknowledged and a round
+  trip + resend time has passed): to 1/2 when later messages arrived (a real
+  gap), to 3/4 on a timeout alone. Undo: when a resent message is
+  acknowledged sooner than half a round trip after the resend, the
+  acknowledgement was for the original; the window and threshold from before
+  the cut come back (counted as `spurious=` in the `[chan]` log line).
 - Free relay (`RELAYSPEED` received and the link goes through the relay): the
   channel paces itself to 3/4 of that speed, because the relay drops what goes
   over it and the screen needs the rest.
