@@ -83,6 +83,11 @@ type
     FRxLock: TCriticalSection;
     FRxTimer: TTimer;
     FSendLock: TCriticalSection;  // serialises socket sends across threads
+    // A UDP send that Windows refused (e.g. 10051, no route to one of the
+    // partner's addresses). Noted under FSendLock, written to the log by Tick.
+    FSendErrText: string;
+    FSendErrCount: Integer;
+    FSendErrLogged: UInt64;
     FRelayHost: string;
     FRelayIP: string;
     FRelayPort: Word;
@@ -1360,7 +1365,21 @@ begin
   begin
     FSendLock.Enter;
     try
-      FUDP.Bindings[0].SendTo(AIP, APort, TIdBytes(AData), Id_IPv4);
+      try
+        FUDP.Bindings[0].SendTo(AIP, APort, TIdBytes(AData), Id_IPv4);
+      except
+        // UDP is fire and forget: a send Windows refuses at once (10051 network
+        // unreachable, 10065 host unreachable, ...) is just a lost packet. The
+        // connect tries several of the partner's addresses at the same time
+        // (LAN, public, predicted ports); one with no route here must not end
+        // up as an error on screen while another path works. Logged by Tick.
+        on E: Exception do
+        begin
+          Inc(FSendErrCount);
+          FSendErrText := Format('send to %s:%d failed: %s',
+            [AIP, APort, StringReplace(E.Message, sLineBreak, ' ', [rfReplaceAll])]);
+        end;
+      end;
     finally
       FSendLock.Leave;
     end;
@@ -1615,8 +1634,25 @@ end;
 procedure TReachClient.Tick(Sender: TObject);
 var
   Now: UInt64;
+  ErrText: string;
+  ErrCount: Integer;
 begin
   Now := Ticks;
+  // Refused UDP sends: to the log only, at most every 30 seconds
+  if (FSendErrCount > 0) and ((FSendErrLogged = 0) or (Now - FSendErrLogged >= 30000)) then
+  begin
+    FSendLock.Enter;
+    try
+      ErrText := FSendErrText;
+      ErrCount := FSendErrCount;
+      FSendErrCount := 0;
+    finally
+      FSendLock.Leave;
+    end;
+    FSendErrLogged := Now;
+    Log(Format('Network: %s (%d time(s); ignored, other paths are used)',
+      [ErrText, ErrCount]));
+  end;
   if (FTestToken <> '') and (Now - FTestStart > TestTimeoutMs) then
   begin
     if FRelayIP = '' then

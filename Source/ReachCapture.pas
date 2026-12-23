@@ -74,6 +74,16 @@ function SharedRefreshRate: Integer;
 /// hidden the mouse pointer on this PC.
 function PointerHidden: Boolean;
 
+/// A PC whose monitor is off or unplugged: Windows sees no screen and drops the
+/// desktop to 640x480 or 800x600, which is what the helper then gets (already
+/// at the sign-in screen). When the main screen is that small, this switches it
+/// to the last good size seen on this PC, else 1920x1080, else the largest mode
+/// the graphics card offers - for now only, not saved: the next monitor change
+/// or restart puts Windows' own choice back. A normal size is remembered.
+/// True when the size was changed; AInfo says what happened (for the log, ''
+/// when there was nothing to do).
+function FixHeadlessScreen(out AInfo: string): Boolean;
+
 /// Starts the local privileged desktop broker used by ReachService's /agent
 /// process. It does not register with the relay or create a Reach ID.
 procedure StartPrivilegedDesktopAgent(ASessionId: DWORD);
@@ -121,7 +131,8 @@ implementation
 
 uses
   Winapi.D3DCommon, Winapi.D3D11, Winapi.DXGI, Winapi.DXGI1_2, Winapi.DxgiType,
-  Winapi.DxgiFormat, Winapi.ActiveX, Winapi.MultiMon, System.IOUtils, ReachAgentLaunch;
+  Winapi.DxgiFormat, Winapi.ActiveX, Winapi.MultiMon, System.IOUtils, System.Win.Registry,
+  ReachAgentLaunch;
 
 const
   MOUSEEVENTF_XDOWN = $0080;  // not in Winapi.Windows
@@ -1505,6 +1516,128 @@ begin
     if EnumDisplaySettings(Info.szDevice, DWORD(-1) {ENUM_CURRENT_SETTINGS}, Mode) and
        (Mode.dmDisplayFrequency > 1) then  // 0 and 1 mean "the hardware default"
       Result := Mode.dmDisplayFrequency;
+  finally
+    LeavePhysicalPixels(Old);
+  end;
+end;
+
+const
+  ScreenKey = 'Software\Reach';
+  ScreenValue = 'LastGoodScreen';  // "2560x1440"
+
+function FixHeadlessScreen(out AInfo: string): Boolean;
+var
+  Old: NativeInt;
+  Mon: HMONITOR;
+  Info: TMonitorInfoEx;
+  Cur, Mode, Best: TDevMode;
+  I: DWORD;
+  GoodW, GoodH, Score, BestScore: Integer;
+  Reg: TRegistry;
+  S: string;
+  P: Integer;
+  Res: Longint;
+begin
+  Result := False;
+  AInfo := '';
+  Old := EnterPhysicalPixels;
+  try
+    Mon := MonitorFromPoint(Point(0, 0), MONITOR_DEFAULTTOPRIMARY);
+    FillChar(Info, SizeOf(Info), 0);
+    Info.cbSize := SizeOf(Info);
+    if (Mon = 0) or not GetMonitorInfo(Mon, PMonitorInfo(@Info)) then
+      Exit;
+    FillChar(Cur, SizeOf(Cur), 0);
+    Cur.dmSize := SizeOf(Cur);
+    if not EnumDisplaySettings(Info.szDevice, DWORD(-1) {ENUM_CURRENT_SETTINGS}, Cur) then
+      Exit;
+    GoodW := 0;
+    GoodH := 0;
+    Reg := TRegistry.Create(KEY_READ or KEY_WRITE);
+    try
+      Reg.RootKey := HKEY_CURRENT_USER;
+      if Reg.OpenKey(ScreenKey, True) then
+      begin
+        if (Cur.dmPelsWidth >= 1024) and (Cur.dmPelsHeight >= 720) then
+        begin
+          // A real screen: remember its size for a later time without one
+          S := Format('%dx%d', [Cur.dmPelsWidth, Cur.dmPelsHeight]);
+          try
+            if Reg.ReadString(ScreenValue) <> S then
+              Reg.WriteString(ScreenValue, S);
+          except
+          end;
+          Exit;
+        end;
+        try
+          S := Reg.ReadString(ScreenValue);
+        except
+          S := '';
+        end;
+        P := Pos('x', S);
+        if P > 0 then
+        begin
+          GoodW := StrToIntDef(Copy(S, 1, P - 1), 0);
+          GoodH := StrToIntDef(Copy(S, P + 1, 8), 0);
+        end;
+      end
+      else if (Cur.dmPelsWidth >= 1024) and (Cur.dmPelsHeight >= 720) then
+        Exit;
+    finally
+      Reg.Free;
+    end;
+    // The screen is 640x480, 800x600 or so: pick a better mode the card offers
+    BestScore := -1;
+    FillChar(Best, SizeOf(Best), 0);
+    I := 0;
+    FillChar(Mode, SizeOf(Mode), 0);
+    Mode.dmSize := SizeOf(Mode);
+    while EnumDisplaySettings(Info.szDevice, I, Mode) do
+    begin
+      Inc(I);
+      if (Mode.dmBitsPerPel < 24) or (Mode.dmPelsWidth <= Cur.dmPelsWidth) or
+         (Mode.dmPelsHeight < Cur.dmPelsHeight) then
+        Continue;
+      if (Integer(Mode.dmPelsWidth) = GoodW) and (Integer(Mode.dmPelsHeight) = GoodH) then
+        Score := 3000000
+      else if (Mode.dmPelsWidth = 1920) and (Mode.dmPelsHeight = 1080) then
+        Score := 2000000
+      else if Mode.dmPelsWidth <= 1920 then
+        Score := Integer(Mode.dmPelsWidth * Mode.dmPelsHeight div 4)  // under 1 million
+      else
+        Score := 0;
+      Score := Score * 4;
+      if Mode.dmDisplayFrequency = 60 then
+        Inc(Score, 2)  // the same size at several rates: 60 Hz
+      else if Mode.dmBitsPerPel = 32 then
+        Inc(Score, 1);
+      if Score > BestScore then
+      begin
+        BestScore := Score;
+        Best := Mode;
+      end;
+      FillChar(Mode, SizeOf(Mode), 0);
+      Mode.dmSize := SizeOf(Mode);
+    end;
+    if BestScore < 0 then
+    begin
+      AInfo := Format('screen is %dx%d (no monitor?) and the graphics card ' +
+        'offers nothing larger; a display emulator plug helps here',
+        [Cur.dmPelsWidth, Cur.dmPelsHeight]);
+      Exit;
+    end;
+    Best.dmFields := DM_PELSWIDTH or DM_PELSHEIGHT or DM_BITSPERPEL;
+    if Best.dmDisplayFrequency > 1 then
+      Best.dmFields := Best.dmFields or DM_DISPLAYFREQUENCY;
+    // Flags 0: for now only, not written to the registry
+    Res := ChangeDisplaySettingsEx(Info.szDevice, Best, 0, 0, nil);
+    Result := Res = DISP_CHANGE_SUCCESSFUL;
+    if Result then
+      AInfo := Format('screen was %dx%d (no monitor?), set to %dx%d',
+        [Cur.dmPelsWidth, Cur.dmPelsHeight, Best.dmPelsWidth, Best.dmPelsHeight])
+    else
+      AInfo := Format('screen is %dx%d (no monitor?), setting %dx%d failed (%d)',
+        [Cur.dmPelsWidth, Cur.dmPelsHeight, Best.dmPelsWidth, Best.dmPelsHeight, Res]);
   finally
     LeavePhysicalPixels(Old);
   end;

@@ -171,6 +171,7 @@ type
     procedure SendCtrlAltDel;
     procedure ClearWallpaper;
     procedure RestoreWallpaper;
+    procedure CheckHeadlessScreen;
     procedure Send(const AData: TIdBytes);
     procedure ClientData(Sender: TObject; const AData: TIdBytes);
     procedure ClientPathChanged(Sender: TObject);
@@ -792,6 +793,23 @@ begin
   SetWallpaperAsync(FOldWallpaper);
 end;
 
+/// Helped PC with its monitor off or unplugged: Windows dropped the desktop to
+/// 640x480 or so. Give it a usable size again (ReachCapture.FixHeadlessScreen);
+/// the capture picks up the new size by itself.
+procedure TReachSession.CheckHeadlessScreen;
+var
+  Info: string;
+begin
+  try
+    FixHeadlessScreen(Info);
+    if Info <> '' then
+      DiagLog('screen: ' + Info);
+  except
+    on E: Exception do
+      DiagLog('screen check failed: ' + E.Message);
+  end;
+end;
+
 procedure TReachSession.AskPermission;
 var
   G: ISessionGuard;
@@ -859,6 +877,7 @@ begin
   // ends a session with the Disconnect button in the main Reach window instead.
   if not FKeepWallpaper then
     ClearWallpaper;
+  CheckHeadlessScreen;  // monitor off: not a 640x480 picture for the helper
 
   FCaptureTimer := NewTimer(CaptureIntervalMs, CaptureTimer);
   FSendTimer := NewTimer(SendIntervalMs, SendTimer);
@@ -1272,6 +1291,9 @@ begin
     DiagLog(Format('host heartbeat tick=%d sent=%d inputs=%d inflight=%d fps=%d mode=%d [%s] (%s)',
       [FModeTicks, FFramesSent, FInputsRx, FFrameTx.Count, LevelFps(FLevel),
        CurrentMode, FCapturer.Diag, FRateWhy]));
+  // The monitor may go off (or be switched off) during the session too
+  if FModeTicks mod (HeartbeatTicks * 5) = 0 then  // ~ every 10 s
+    CheckHeadlessScreen;
   CheckFrameRate;
   if FGaming then
     GamingCheck;

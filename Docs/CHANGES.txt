@@ -220,6 +220,14 @@ Added
   the line under the bar says "Admin". Its hint explains what it does. A
   helped PC with an older Reach Out keeps the button, as before.
 Fixed
+- A helped PC with its monitor off or unplugged showed the helper a tiny
+  640x480 picture (Windows drops to that when it sees no screen), already at
+  the sign-in screen. Reach Out now sets the last good size of that PC again
+  (else 1920x1080), for the session only, also when the monitor goes off
+  during a session.
+- 'Socket Error # 10051' (network unreachable) could pop up while the session
+  worked fine: one of the addresses tried at the same time had no route. Such
+  refused sends now only go to Reach.log.
 - Install now could fail with an unclear error, for example when nobody could
   answer the Windows admin prompt; it now installs through the Reach Out
   service and says why if it still fails.
